@@ -448,9 +448,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         );
       }
 
-      if (updateRoom && femaleUid) {
+      if (updateRoom && femaleUid && callId) {
         try {
-          await RoomService.endCall(femaleUid);
+          await RoomService.endCall(femaleUid, callId);
         } catch (error) {
           console.error('Unable to update ended call:', error);
         }
@@ -528,13 +528,13 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     billingChargeInProgressRef.current = true;
 
     try {
-      const charged = await RoomService.chargeCallMinute(femaleUid);
+      const charged = await RoomService.chargeCallMinute(femaleUid, callId);
       if (charged) minuteChargedRef.current = true;
       return charged;
     } finally {
       billingChargeInProgressRef.current = false;
     }
-  }, [femaleUid]);
+  }, [callId, femaleUid]);
 
   const startBilling = useCallback(async () => {
     if (
@@ -636,6 +636,16 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         peerRecoveryRef.current?.();
         peerRecoveryRef.current = null;
         connectedRef.current = true;
+        const callStartedAt = await RoomService.callConnected(femaleUid, callId)
+          .catch(error => {
+            console.warn('Unable to verify the active call:', error);
+            return null;
+          });
+        if (callEndedRef.current || !connectedRef.current) return;
+        if (callStartedAt === null) {
+          finishCall(false);
+          return;
+        }
         setConnected(true);
         if (!callConnectedAtRef.current) {
           callConnectedAtRef.current = Date.now();
@@ -657,7 +667,14 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           );
         }
 
-        const callStartedAt = await RoomService.callConnected(femaleUid);
+        if (callEndedRef.current) {
+          if (callId && participantUid) {
+            RoomService.stopCallPresence(callId, participantUid).catch(error =>
+              console.warn('Unable to clear call presence:', error),
+            );
+          }
+          return;
+        }
         startTimer(callStartedAt);
         if (isCaller && !callStartedTrackedRef.current) {
           callStartedTrackedRef.current = true;

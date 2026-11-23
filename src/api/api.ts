@@ -183,6 +183,14 @@ class Api {
     );
   }
 
+  endCallForAdmin(roomId: string, callId: string) {
+    const room = encodeURIComponent(roomId);
+    const call = encodeURIComponent(callId);
+    return this.post<{ success: boolean; ended: boolean }>(
+      `/admin/rooms/${room}/calls/${call}/end`,
+    );
+  }
+
   sendExpertApprovalNotification(uid: string) {
     return this.post<{ success: boolean; delivered: boolean }>(
       `/admin/users/${encodeURIComponent(uid)}/expert-approval-notification`,
@@ -214,6 +222,17 @@ class Api {
   }) {
     return this.post<{ success: boolean; delivered?: boolean }>(
       '/sendHostFollowUpNotification', payload,
+    );
+  }
+
+  sendHostNotificationForAdmin(payload: {
+    hostUid: string;
+    recipientUid: string;
+    message: string;
+  }) {
+    return this.post<{ success: boolean; delivered: boolean }>(
+      '/admin/notifications/host',
+      payload,
     );
   }
 }

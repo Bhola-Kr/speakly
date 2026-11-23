@@ -21,12 +21,10 @@ import RoomService, { CallHistory } from '../firebase/RoomService';
 import Colors from '../constants/colors';
 import { copy } from '../constants/strings';
 import { sendHostFollowUpPush } from '../api/calls';
-
-const FOLLOW_UP_TEMPLATES = [
-  'Aapse baat karke bahut accha laga 😊 Jab free ho, phir call karna!',
-  'Aaj thoda time mile toh call karna, aapse baat karne ka mann hai 💬',
-  'Thank you for calling! Aapka call accha laga 😊 Phir jaldi baat karte hain!',
-];
+import {
+  HOST_FOLLOW_UP_MAX_LENGTH,
+  HOST_FOLLOW_UP_TEMPLATES,
+} from '../constants/hostFollowUp';
 
 const COLORS = {
   background: Colors.background,
@@ -268,7 +266,7 @@ const FemaleHistoryScreen: React.FC<Props> = ({ navigation }) => {
               To {messageTarget?.maleInfo?.name || 'caller'} from your call history
             </Text>
             <Text style={styles.templateHeading}>Quick messages</Text>
-            {FOLLOW_UP_TEMPLATES.map(template => (
+            {HOST_FOLLOW_UP_TEMPLATES.map(template => (
               <TouchableOpacity
                 key={template}
                 style={[styles.template, message === template && styles.templateSelected]}
@@ -282,12 +280,14 @@ const FemaleHistoryScreen: React.FC<Props> = ({ navigation }) => {
               onChangeText={setMessage}
               placeholder="Or type your own message..."
               placeholderTextColor={COLORS.body}
-              maxLength={240}
+              maxLength={HOST_FOLLOW_UP_MAX_LENGTH}
               multiline
               textAlignVertical="top"
               style={styles.messageInput}
             />
-            <Text style={styles.characterCount}>{message.length}/240</Text>
+            <Text style={styles.characterCount}>
+              {message.length}/{HOST_FOLLOW_UP_MAX_LENGTH}
+            </Text>
             <TouchableOpacity
               accessibilityRole="button"
               disabled={sending || !message.trim()}

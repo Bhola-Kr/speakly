@@ -275,6 +275,7 @@ Thank you.`);
     [activeScreen],
   );
   const femaleUid = user?.isExpert === true ? String(user?.uid || '') : '';
+  const hostBusy = user?.profile?.status === 'busy';
   const syncActiveScreen = () =>
     setActiveScreen(navigationRef.getCurrentRoute()?.name ?? 'Splash');
 
@@ -354,6 +355,15 @@ Thank you.`);
     }
     let subscribed = true;
     const unsubscribe = RoomService.listenCallStatus(femaleUid, async room => {
+      if (
+        hostBusy &&
+        room &&
+        ['ended', 'waiting', 'rejected', 'men_rejected'].includes(room.status)
+      ) {
+        RoomService.restoreHostStatusAfterCall(femaleUid).catch(error =>
+          console.warn('Unable to restore host status after call:', error),
+        );
+      }
       const pendingAction = await consumePendingAcceptedCall();
       if (!subscribed) return;
       if (room?.status === 'ringing' && room.male && !activeCall) {
@@ -406,7 +416,7 @@ Thank you.`);
       subscribed = false;
       unsubscribe();
     };
-  }, [activeCall, femaleUid]);
+  }, [activeCall, femaleUid, hostBusy]);
 
   const acceptIncomingCall = React.useCallback(async () => {
     if (!incomingRoom || !femaleUid) return;

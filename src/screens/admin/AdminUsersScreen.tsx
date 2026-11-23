@@ -35,6 +35,8 @@ import {
 import type { PaymentTransaction } from '../../api/api';
 import HostCallCompletionRate from '../../components/HostCallCompletionRate';
 import { HOST_CALL_COMPLETION_LIMIT } from '../../firebase/RoomService';
+import AdminActiveCalls from './AdminActiveCalls';
+import AdminHostNotification from './AdminHostNotification';
 
 type UserRecord = Record<string, any> & { uid?: string };
 type ExpertApplication = {
@@ -101,6 +103,7 @@ type DailyExpertSummary = {
 
 const DEFAULT_EXPERT_CALL_RATE_PER_MINUTE = 1;
 const USER_PAGE_SIZE = 50;
+const DIRECTORY_PAGE_SIZE = 200;
 const ADMIN_QUEUE_LIMIT = 100;
 const ACTIVITY_OVERVIEW_LIMIT = 50;
 const HISTORY_PAGE_SIZE = 50;
@@ -270,22 +273,63 @@ const getPreferredLanguage = (user: UserRecord) =>
       user.profile?.nativeLanguage ||
       '',
   ).trim();
-const matches = (user: UserRecord, query: string) =>
-  [
+const normalizeSearchText = (value: unknown) =>
+  String(value ?? '')
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+const phoneDigits = (value: unknown) => {
+  const digits = String(value ?? '').normalize('NFKC').replace(/\D/g, '');
+  return /^(?:91|0)[6-9]\d{9}$/.test(digits) ? digits.slice(-10) : digits;
+};
+const matches = (user: UserRecord, query: string) => {
+  const phoneQuery = /^[+\d\s().-]+$/.test(query) ? phoneDigits(query) : '';
+  if (phoneQuery) {
+    return [user.uid, user.phone, user.profile?.phone].some(value =>
+      phoneDigits(value).includes(phoneQuery),
+    );
+  }
+  return [
     user.uid,
     user.phone,
+    user.profile?.phone,
     user.profile?.name,
     user.profile?.tamilName,
     getPreferredLanguage(user),
-  ]
-    .map(value => String(value || '').toLocaleLowerCase())
-    .some(value => value.includes(query.trim().toLocaleLowerCase()));
+  ].some(value => normalizeSearchText(value).includes(query));
+};
+const matchesNotificationUser = (user: UserRecord, query: string) =>
+  matches(user, normalizeSearchText(query));
+
+const toDirectoryUser = (user: UserRecord): UserRecord => ({
+  uid: user.uid,
+  phone: user.phone,
+  createdAt: user.createdAt,
+  isExpert: user.isExpert,
+  profile: user.profile,
+  verification: { voiceVerified: user.verification?.voiceVerified },
+  wallet: { balance: user.wallet?.balance },
+  expertApplication: user.expertApplication
+    ? { language: user.expertApplication.language }
+    : undefined,
+  expertEarnings: {
+    available: user.expertEarnings?.available,
+    total: user.expertEarnings?.total,
+  },
+});
 
 export const AdminUsersScreen = ({ navigation }: any) => {
   const { user: currentUser } = useUser();
-  const allowed = currentUser?.isAdmin || false;
+  const allowed = currentUser?.isAdmin === true;
   const [users, setUsers] = useState<UserRecord[]>([]);
-  const [searchResults, setSearchResults] = useState<UserRecord[]>([]);
+  const [directoryUsers, setDirectoryUsers] = useState<UserRecord[]>([]);
+  const [hostsOnly, setHostsOnly] = useState(false);
+  const [positiveBalanceOnly, setPositiveBalanceOnly] = useState(false);
+  const [directoryRefreshKey, setDirectoryRefreshKey] = useState(0);
+  const [hostNotificationOpen, setHostNotificationOpen] = useState(false);
+  const [activeCallsRefreshKey, setActiveCallsRefreshKey] = useState(0);
+  const [directoryError, setDirectoryError] = useState('');
   const [query, setQuery] = useState('');
   const [userCursor, setUserCursor] = useState<UserCursor | null>(null);
   const [hasMoreUsers, setHasMoreUsers] = useState(true);
@@ -293,7 +337,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [adminTab, setAdminTab] = useState<
-    'users' | 'activity' | 'withdrawals'
+    'users' | 'activity' | 'withdrawals' | 'activeCalls'
   >('users');
   const [expertHistoryRefreshKey, setExpertHistoryRefreshKey] = useState(0);
   const [searching, setSearching] = useState(false);
@@ -328,10 +372,32 @@ export const AdminUsersScreen = ({ navigation }: any) => {
     null,
   );
   const selectedExpertUid = selectedExpert?.expertUid || '';
-  const isSearching = query.trim().length > 0;
+  const searchQuery = normalizeSearchText(query);
+  const usesDirectory =
+    Boolean(searchQuery) || hostsOnly || positiveBalanceOnly;
+  const directoryVisible = usesDirectory && adminTab === 'users';
+  const needsDirectory = directoryVisible || hostNotificationOpen;
   const displayedUsers = useMemo(
-    () => (isSearching ? searchResults : users),
-    [isSearching, searchResults, users],
+    () =>
+      usesDirectory
+        ? directoryUsers.filter(user => {
+            const balance = Number(user.wallet?.balance);
+            return (
+              (!hostsOnly || user.isExpert === true) &&
+              (!positiveBalanceOnly ||
+                (Number.isFinite(balance) && balance > 0)) &&
+              (!searchQuery || matches(user, searchQuery))
+            );
+          })
+        : users,
+    [
+      directoryUsers,
+      hostsOnly,
+      positiveBalanceOnly,
+      searchQuery,
+      users,
+      usesDirectory,
+    ],
   );
   const expertGroups = useMemo<ExpertActivityGroup[]>(() => {
     const groups = new Map<string, ExpertActivity[]>();
@@ -453,9 +519,14 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   );
 
   const refreshAdminData = async () => {
+    if (adminTab === 'activeCalls') {
+      setActiveCallsRefreshKey(key => key + 1);
+      return;
+    }
     if (refreshing) return;
     try {
       setRefreshing(true);
+      if (directoryVisible) setDirectoryRefreshKey(key => key + 1);
       setUserCursor(null);
       setHasMoreUsers(true);
       await loadUsers(false);
@@ -743,48 +814,59 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   }, [allowed]);
 
   useEffect(() => {
-    const needle = query.trim();
-    if (!allowed || !needle) {
-      setSearchResults([]);
+    setDirectoryUsers([]);
+    setDirectoryError('');
+    if (!allowed || !needsDirectory) {
       setSearching(false);
       return;
     }
     let cancelled = false;
-    const timer = setTimeout(async () => {
+    setSearching(true);
+    const loadDirectory = async () => {
       try {
-        setSearching(true);
-        setError('');
-        const found = users.filter(user => matches(user, needle));
-        const validFirebaseKey = !['.', '#', '$', '[', ']', '/'].some(
-          character => needle.includes(character),
-        );
-        if (validFirebaseKey) {
-          const exactSnapshot = await database()
-            .ref(`users/${needle}`)
+        const records: UserRecord[] = [];
+        const usersByKey = database().ref('users').orderByKey();
+        let cursor: string | null = null;
+        while (!cancelled) {
+          const page = cursor ? usersByKey.startAt(cursor) : usersByKey;
+          const snapshot = await page
+            .limitToFirst(DIRECTORY_PAGE_SIZE)
             .once('value');
-          const exact = getUser(exactSnapshot);
-          if (
-            exact &&
-            !found.some(user => String(user.uid) === String(exact.uid))
-          ) {
-            found.push(exact);
+          if (cancelled) return;
+          let count = 0;
+          let lastKey: string | null = null;
+          snapshot.forEach(child => {
+            count++;
+            lastKey = child.key;
+            if (child.key !== cursor) {
+              const user = getUser(child);
+              if (user) records.push(toDirectoryUser(user));
+            }
+            return false;
+          });
+          if (count < DIRECTORY_PAGE_SIZE || !lastKey || lastKey === cursor) {
+            break;
           }
+          cursor = lastKey;
         }
-        if (!cancelled) setSearchResults(sortNewestUsersFirst(found));
+        if (cancelled) return;
+        setDirectoryUsers(sortNewestUsersFirst(records));
       } catch (searchError: any) {
         if (!cancelled) {
-          setSearchResults([]);
-          setError(readableError(searchError, 'Unable to search users.'));
+          setDirectoryUsers([]);
+          setDirectoryError(
+            readableError(searchError, 'Unable to load user matches.'),
+          );
         }
       } finally {
         if (!cancelled) setSearching(false);
       }
-    }, 350);
+    };
+    loadDirectory();
     return () => {
       cancelled = true;
-      clearTimeout(timer);
     };
-  }, [allowed, query, users]);
+  }, [allowed, currentUser?.uid, directoryRefreshKey, needsDirectory]);
 
   const selectUser = async (item: UserRecord) => {
     const uid = String(item.uid || '');
@@ -879,7 +961,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
             },
           };
     setUsers(previous => previous.map(update));
-    setSearchResults(previous => previous.map(update));
+    setDirectoryUsers(previous => previous.map(update));
   };
 
   const saveUser = async () => {
@@ -983,7 +1065,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
               setUsers(previous =>
                 previous.filter(user => String(user.uid) !== uid),
               );
-              setSearchResults(previous =>
+              setDirectoryUsers(previous =>
                 previous.filter(user => String(user.uid) !== uid),
               );
               setSelectedUid('');
@@ -1289,7 +1371,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
             {name}
           </Text>
           <Text style={styles.userMeta} numberOfLines={1}>
-            {String(item.phone || uid)}
+            {String(item.phone || item.profile?.phone || uid)}
           </Text>
           <Text style={styles.userCreated} numberOfLines={1}>
             Joined {formatCreatedAt(item.createdAt)}
@@ -1360,6 +1442,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           [
             { id: 'users', label: 'Users', count: applications.length },
             { id: 'activity', label: 'Activity', count: 0 },
+            { id: 'activeCalls', label: 'Active Calls', count: 0 },
             {
               id: 'withdrawals',
               label: 'Withdrawals',
@@ -1382,6 +1465,9 @@ export const AdminUsersScreen = ({ navigation }: any) => {
             ]}
           >
             <Text
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              numberOfLines={1}
               style={[
                 styles.adminTabText,
                 adminTab === tab.id && styles.adminTabTextSelected,
@@ -1397,6 +1483,9 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           </TouchableOpacity>
         ))}
       </View>
+      {adminTab === 'activeCalls' && (
+        <AdminActiveCalls key={activeCallsRefreshKey} />
+      )}
       {adminTab === 'activity' && (
         <FlatList
           data={expertGroups}
@@ -1426,7 +1515,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           }
         />
       )}
-      {adminTab !== 'activity' && (
+      {(adminTab === 'users' || adminTab === 'withdrawals') && (
         <FlatList
           key={adminTab}
           data={adminTab === 'users' ? displayedUsers : []}
@@ -1435,7 +1524,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={styles.content}
           onEndReached={() => {
-            if (adminTab === 'users' && !isSearching) loadUsers(true);
+            if (adminTab === 'users' && !usesDirectory) loadUsers(true);
           }}
           onEndReachedThreshold={0.35}
           ListHeaderComponent={
@@ -1443,51 +1532,113 @@ export const AdminUsersScreen = ({ navigation }: any) => {
               {adminTab === 'withdrawals' && renderWithdrawals()}
               {adminTab === 'users' && (
                 <>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    onPress={() => setHostNotificationOpen(true)}
+                    style={styles.hostNotificationButton}
+                  >
+                    <MaterialCommunityIcons
+                      name="bell-outline"
+                      size={20}
+                      color={Colors.primaryPressed}
+                    />
+                    <Text style={styles.hostNotificationLabel}>
+                      Send host notification
+                    </Text>
+                  </TouchableOpacity>
                   {renderApplications()}
                   <TextInput
                     value={query}
                     onChangeText={setQuery}
-                    placeholder="Search all users..."
+                    placeholder="Search by name or phone number"
                     placeholderTextColor={Colors.placeholder}
                     style={styles.searchInput}
                     autoCapitalize="none"
                     autoCorrect={false}
                     clearButtonMode="while-editing"
                   />
-                  {error ? <Text style={styles.error}>{error}</Text> : null}
+                  <View style={styles.userFilters}>
+                    {[
+                      {
+                        label: 'Hosts only',
+                        enabled: hostsOnly,
+                        toggle: setHostsOnly,
+                      },
+                      {
+                        label: 'Balance above ₹0',
+                        enabled: positiveBalanceOnly,
+                        toggle: setPositiveBalanceOnly,
+                      },
+                    ].map(filter => (
+                      <TouchableOpacity
+                        key={filter.label}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: filter.enabled }}
+                        onPress={() => filter.toggle(value => !value)}
+                        style={[
+                          styles.userFilter,
+                          filter.enabled && styles.userFilterSelected,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.userFilterText,
+                            filter.enabled && styles.userFilterTextSelected,
+                          ]}
+                        >
+                          {filter.label}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  {directoryError || error ? (
+                    <Text style={styles.error}>{directoryError || error}</Text>
+                  ) : null}
                   <View style={styles.resultInfo}>
                     <Text style={styles.resultText}>
-                      {isSearching
-                        ? `${displayedUsers.length} matches`
+                      {usesDirectory
+                        ? searching
+                          ? 'Loading all users…'
+                          : `${displayedUsers.length} matches`
                         : `${users.length} users loaded`}
                     </Text>
-                    {searching ? (
-                      <ActivityIndicator size="small" color={Colors.secondary} />
-                    ) : null}
                   </View>
                 </>
               )}
             </>
           }
           ListEmptyComponent={
-            adminTab !== 'users' ? null : loading || searching ? (
+            adminTab !== 'users' || (usesDirectory && directoryError) ? null : (
+              usesDirectory ? searching : loading
+            ) ? (
               <ActivityIndicator color={Colors.secondary} style={styles.loader} />
             ) : (
               <Text style={styles.empty}>
-                {isSearching ? 'No users found.' : 'No users available.'}
+                {usesDirectory ? 'No matching users.' : 'No users available.'}
               </Text>
             )
           }
           ListFooterComponent={
-            adminTab !== 'users' ? null : loadingMore ? (
+            adminTab !== 'users' || usesDirectory ? null : loadingMore ? (
               <ActivityIndicator
                 color={Colors.secondary}
                 style={styles.footerLoader}
               />
-            ) : !isSearching && users.length > 0 && !hasMoreUsers ? (
+            ) : users.length > 0 && !hasMoreUsers ? (
               <Text style={styles.endText}>All users loaded</Text>
             ) : null
           }
+        />
+      )}
+
+      {hostNotificationOpen && (
+        <AdminHostNotification
+          users={directoryUsers}
+          loading={searching}
+          error={directoryError}
+          matchesUser={matchesNotificationUser}
+          onRetry={() => setDirectoryRefreshKey(key => key + 1)}
+          onClose={() => setHostNotificationOpen(false)}
         />
       )}
 
@@ -1920,7 +2071,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
                   ]}
                 >
                   <MaterialCommunityIcons
-                    name="phone-clock-outline"
+                    name="phone-log-outline"
                     size={18}
                     color={
                       expertHistoryTab === 'calls'
@@ -2127,7 +2278,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   adminTabSelected: { backgroundColor: Colors.primary },
-  adminTabText: { color: Colors.subText, fontSize: 12, fontWeight: '700' },
+  adminTabText: {
+    flexShrink: 1,
+    color: Colors.subText,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   adminTabTextSelected: { color: Colors.white },
   tabBadge: {
     marginLeft: 4,
@@ -2141,6 +2297,38 @@ const styles = StyleSheet.create({
   },
   tabBadgeText: { color: Colors.primary, fontSize: 10, fontWeight: '800' },
   content: { paddingHorizontal: 16, paddingBottom: 60, flexGrow: 1 },
+  hostNotificationButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 48,
+    marginTop: 6,
+    marginBottom: 10,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    backgroundColor: Colors.primaryLight,
+  },
+  hostNotificationLabel: {
+    color: Colors.primaryPressed,
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  userFilters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+  userFilter: {
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: Colors.surface,
+  },
+  userFilterSelected: {
+    borderColor: Colors.primary,
+    backgroundColor: Colors.primaryLight,
+  },
+  userFilterText: { color: Colors.text, fontSize: 13, fontWeight: '700' },
+  userFilterTextSelected: { color: Colors.primaryPressed },
   reviewSection: { marginTop: 8, marginBottom: 20 },
   reviewHeadingRow: {
     flexDirection: 'row',

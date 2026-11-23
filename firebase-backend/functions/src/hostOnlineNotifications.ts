@@ -6,9 +6,12 @@ const DATA_ROOT = 'speakly';
 const EXPERT_STATUS_PATH = '/speakly/users/{hostUid}/profile/status';
 const GENERAL_NOTIFICATION_CHANNEL_ID = 'voicetamil_general';
 const TEST_HOST_PHONE = '8826520718';
+const HOST_ONLINE_COOLDOWN_MS = 10 * 60 * 1000;
 
 const normalizePhone = (value: unknown) =>
-  String(value || '').replace(/\D/g, '').slice(-10);
+  String(value || '')
+    .replace(/\D/g, '')
+    .slice(-10);
 
 export const notifyAllUsersWhenExpertOnline = onValueWritten(
   EXPERT_STATUS_PATH,
@@ -16,17 +19,23 @@ export const notifyAllUsersWhenExpertOnline = onValueWritten(
     const hostUid = String(event.params.hostUid || '');
     const previousStatus = event.data.before.val();
     const nextStatus = event.data.after.val();
-    if (!hostUid || previousStatus === 'online' || nextStatus !== 'online') {
+    if (
+      !hostUid ||
+      nextStatus !== 'online' ||
+      ['online', 'busy', 'active'].includes(previousStatus)
+    ) {
       return;
     }
 
     const database = admin.database();
-    const [hostSnapshot, usersSnapshot] = await Promise.all([
-      database.ref(`${DATA_ROOT}/users/${hostUid}`).once('value'),
-      database.ref(`${DATA_ROOT}/users`).once('value'),
-    ]);
+    const hostSnapshot = await database
+      .ref(`${DATA_ROOT}/users/${hostUid}`)
+      .once('value');
     const host = hostSnapshot.val();
-    if (!host || (host.isExpert !== true && host.profile?.role !== 'expert')) {
+    if (
+      host?.profile?.status !== 'online' ||
+      (host.isExpert !== true && host.profile.role !== 'expert')
+    ) {
       return;
     }
     const hostPhones = [host.phone, host.profile?.phone].map(normalizePhone);
@@ -37,14 +46,36 @@ export const notifyAllUsersWhenExpertOnline = onValueWritten(
       return;
     }
 
+    const now = Date.now();
+    const eventTime = Date.parse(event.time);
+    // Reserve before sending so concurrent invocations and partial FCM failures
+    // cannot send a second broadcast in the same cooldown.
+    const reservation = await database
+      .ref(`${DATA_ROOT}/hostOnlineNotificationCooldowns/${hostUid}`)
+      .transaction(current => {
+        const previous = Number(current) || 0;
+        if (
+          previous > 0 &&
+          (now - previous < HOST_ONLINE_COOLDOWN_MS || eventTime <= previous)
+        ) {
+          return undefined;
+        }
+        return now;
+      });
+    if (!reservation.committed) return;
+
     const hostName = String(
       host.profile?.name || host.profile?.tamilName || 'A host',
     ).trim();
+    const usersSnapshot = await database
+      .ref(`${DATA_ROOT}/users`)
+      .once('value');
     const tokens = new Set<string>();
     usersSnapshot.forEach(userSnapshot => {
       if (userSnapshot.key === hostUid) return;
       const tokenData = userSnapshot.child('fcmTokens').val();
-      const token = typeof tokenData === 'string' ? tokenData : tokenData?.token;
+      const token =
+        typeof tokenData === 'string' ? tokenData : tokenData?.token;
       if (typeof token === 'string' && token.trim()) tokens.add(token.trim());
     });
 

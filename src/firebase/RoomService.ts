@@ -1,4 +1,5 @@
 import auth from '@react-native-firebase/auth';
+import firebaseDatabase from '@react-native-firebase/database';
 import { scopedDatabase as database } from './firebase';
 import { normalizeCallRate } from '../constants/constants';
 import {
@@ -9,7 +10,16 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FEMALE_AVAILABILITY_KEY = 'femaleAvailabilityEnabled';
+export const CALL_IDLE_TIMEOUT_MS = 120 * 1000;
 export const HOST_CALL_COMPLETION_LIMIT = 50;
+
+export const getCallProgressTime = (
+  room: Pick<Room, 'updatedAt' | 'callStartedAt'>,
+  now: number,
+) =>
+  [Number(room.updatedAt), Number(room.callStartedAt)].find(
+    time => time > 0 && time <= now + CALL_IDLE_TIMEOUT_MS,
+  ) ?? 0;
 
 export type HostCallCompletion = {
   completed: number;
@@ -140,12 +150,21 @@ class RoomService {
     ]);
   }
 
-  private scheduleRoomReset(femaleUid: string, terminalStatus: RoomStatus) {
+  private scheduleRoomReset(
+    femaleUid: string,
+    terminalStatus: RoomStatus,
+    callId?: string,
+  ) {
     setTimeout(() => {
       database()
         .ref(`rooms/${femaleUid}`)
         .transaction(room => {
-          if (!room || room.status !== terminalStatus) {
+          if (room === null) return null;
+          if (
+            !room ||
+            room.status !== terminalStatus ||
+            (callId && room.currentCallId !== callId)
+          ) {
             return;
           }
 
@@ -160,8 +179,36 @@ class RoomService {
             updatedAt: Date.now(),
           };
         })
+        .then(async result => {
+          if (
+            terminalStatus === 'ended' &&
+            result.committed &&
+            result.snapshot.val()?.status === 'waiting'
+          ) {
+            await this.restoreHostStatusAfterCall(femaleUid);
+          }
+        })
         .catch(error => console.error('Unable to reset room:', error));
     }, 1000);
+  }
+
+  async restoreHostStatusAfterCall(femaleUid: string) {
+    const roomSnapshot = await database().ref(`rooms/${femaleUid}`).once('value');
+    const room = roomSnapshot.val() as Room | null;
+    if (
+      !room ||
+      room.female?.uid !== femaleUid ||
+      !['ended', 'waiting', 'rejected', 'men_rejected'].includes(room.status)
+    ) {
+      return;
+    }
+
+    await database()
+      .ref(`users/${femaleUid}/profile/status`)
+      .transaction(status => {
+        if (status === null) return null;
+        if (status === 'busy') return 'online';
+      });
   }
 
   async goOnline() {
@@ -353,7 +400,11 @@ class RoomService {
         room = { ...initialRoom };
       }
 
-      if (['rejected', 'men_rejected', 'ended'].includes(room.status)) {
+      if (
+        room.status === 'rejected' ||
+        room.status === 'men_rejected' ||
+        (room.status === 'ended' && room.callSettled !== false)
+      ) {
         room.status = 'waiting';
         room.currentCallId = '';
         room.male = null;
@@ -518,11 +569,18 @@ class RoomService {
     }
   }
 
-  async callConnected(femaleUid: string): Promise<number> {
+  async callConnected(femaleUid: string, callId: string): Promise<number | null> {
     const roomRef = database().ref(`rooms/${femaleUid}`);
     const connectedAt = Date.now();
     const transaction = await roomRef.transaction(room => {
-      if (!room || room.status === 'ended' || room.status === 'waiting') {
+      if (room === null) return null;
+      if (
+        !room ||
+        room.currentCallId !== callId ||
+        (room.status !== 'accepted' && room.status !== 'active') ||
+        (room.status === 'active' &&
+          connectedAt - getCallProgressTime(room, connectedAt) > CALL_IDLE_TIMEOUT_MS)
+      ) {
         return;
       }
 
@@ -530,12 +588,12 @@ class RoomService {
         ...room,
         status: 'active',
         callStartedAt: room.callStartedAt || connectedAt,
-        updatedAt: connectedAt,
+        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
       };
     });
     const room = transaction.snapshot.val() as Room | null;
-    if (!transaction.committed || !room) return connectedAt;
-    await this.logExpertActivity(
+    if (!transaction.committed || !room) return null;
+    this.logExpertActivity(
       femaleUid,
       'active',
       room.currentCallId,
@@ -555,16 +613,19 @@ class RoomService {
     await presenceRef.remove();
   }
 
-  async chargeCallMinute(femaleUid: string): Promise<boolean> {
+  async chargeCallMinute(femaleUid: string, callId: string): Promise<boolean> {
     const firebaseUser = this.getCurrentUser();
     const roomRef = database().ref(`rooms/${femaleUid}`);
     const roomSnapshot = await roomRef.once('value');
     const room = roomSnapshot.val() as Room | null;
+    const now = Date.now();
 
     if (
       !room ||
       room.status !== 'active' ||
-      room.male?.uid !== firebaseUser.uid
+      room.currentCallId !== callId ||
+      room.male?.uid !== firebaseUser.uid ||
+      now - getCallProgressTime(room, now) > CALL_IDLE_TIMEOUT_MS
     ) {
       return false;
     }
@@ -590,6 +651,7 @@ class RoomService {
       if (
         !currentRoom ||
         currentRoom.status !== 'active' ||
+        currentRoom.currentCallId !== room.currentCallId ||
         currentRoom.male?.uid !== firebaseUser.uid
       ) {
         return;
@@ -599,7 +661,7 @@ class RoomService {
         ...currentRoom,
         chargedAmount:
           Number(currentRoom.chargedAmount || 0) + callRatePerMinute,
-        updatedAt: Date.now(),
+        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
       };
     });
 
@@ -615,12 +677,13 @@ class RoomService {
     return true;
   }
 
-  async endCall(femaleUid: string) {
+  async endCall(femaleUid: string, callId: string) {
     const roomRef = database().ref(`rooms/${femaleUid}`);
     const endedAt = Date.now();
     const transaction = await roomRef.transaction(room => {
       if (
         !room ||
+        room.currentCallId !== callId ||
         room.status === 'ended' ||
         room.status === 'waiting' ||
         room.callSettled
@@ -642,29 +705,18 @@ class RoomService {
 
     const room = transaction.snapshot.val() as Room;
 
-    if (room.currentCallId) {
-      await this.saveCallHistory(room, endedAt);
-    }
-    await this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(
-      error => console.warn('Unable to record expert activity:', error),
+    this.restoreHostStatusAfterCall(femaleUid).catch(error =>
+      console.warn('Unable to restore host status after call:', error),
     );
-
-    // Wait a moment so both users receive "ended"
-    setTimeout(async () => {
-      const updatedAt = Date.now();
-      await database()
-        .ref()
-        .update({
-          [`rooms/${femaleUid}/status`]: 'waiting',
-          [`rooms/${femaleUid}/currentCallId`]: '',
-          [`rooms/${femaleUid}/male`]: null,
-          [`rooms/${femaleUid}/callStartedAt`]: null,
-          [`rooms/${femaleUid}/callSettled`]: null,
-          [`rooms/${femaleUid}/chargedAmount`]: null,
-          [`rooms/${femaleUid}/updatedAt`]: updatedAt,
-          [`users/${femaleUid}/profile/status`]: 'online',
-        });
-    }, 1000);
+    try {
+      await this.saveCallHistory(room, endedAt);
+    } finally {
+      // Keep the terminal state briefly so both participants receive it.
+      this.scheduleRoomReset(femaleUid, 'ended', callId);
+    }
+    this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(error =>
+      console.warn('Unable to record expert activity:', error),
+    );
   }
 
   async saveCallHistory(room: Room, endedAt: number = Date.now()) {
@@ -710,7 +762,7 @@ class RoomService {
     await database().ref().update(updates);
 
     if (amount > 0 && room.female?.uid && room.currentCallId) {
-      await settleExpertCallEarnings(room.currentCallId).catch(error =>
+      settleExpertCallEarnings(room.currentCallId).catch(error =>
         console.warn('Unable to settle expert earnings:', error),
       );
     }

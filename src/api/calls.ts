@@ -11,6 +11,9 @@ export const saveExpertCompensation = (uid: string, rate: number) =>
 export const settleExpertCallEarnings = (callId: string) =>
   Api.settleExpertEarnings(callId);
 
+export const endCallForAdmin = (roomId: string, callId: string) =>
+  Api.endCallForAdmin(roomId, callId);
+
 export const sendExpertApprovalNotification = (uid: string) =>
   Api.sendExpertApprovalNotification(uid);
 
@@ -131,6 +134,12 @@ export const sendHostFollowUpPush = (payload: {
   callId: string;
   message: string;
 }) => Api.sendHostFollowUpNotification(payload);
+
+export const sendHostNotificationForAdmin = (payload: {
+  hostUid: string;
+  recipientUid: string;
+  message: string;
+}) => Api.sendHostNotificationForAdmin(payload);
 
 // ============================================
 // AGORA TOKEN

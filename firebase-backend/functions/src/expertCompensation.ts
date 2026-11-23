@@ -27,13 +27,13 @@ const notificationDeliveryOptions = {
 const applicationNotificationPath =
   '/speakly/expertApplications/{applicantUid}';
 
-const authenticatedUid = async (req: Request) => {
+export const authenticatedUid = async (req: Request) => {
   const authorization = String(req.headers.authorization || '');
   if (!authorization.startsWith('Bearer ')) throw new Error('UNAUTHENTICATED');
   return (await admin.auth().verifyIdToken(authorization.slice(7).trim())).uid;
 };
 
-const requireAdmin = async (uid: string) => {
+export const requireAdmin = async (uid: string) => {
   const snapshot = await admin
     .database()
     .ref(`${DATA_ROOT}/users/${uid}/isAdmin`)

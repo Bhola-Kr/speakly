@@ -18,16 +18,19 @@ import {
   verifyPayment,
 } from './payments';
 import {
+  authenticatedUid,
   getExpertCompensationForAdmin,
   getMyExpertCompensation,
   notifyExpertApproval,
   notifyAdminsOfExpertApplication,
   notifyAdminsOnExpertApplicationCreated,
+  requireAdmin,
   settleExpertEarnings,
   updateExpertCompensation,
 } from './expertCompensation';
 import { notifyAdminsOnUserOnboarded } from './onboardingNotifications';
-import { cleanupStaleCalls } from './staleCalls';
+import { cleanupStaleCalls, isDatabaseKey } from './staleCalls';
+import { endCallForAdmin } from './adminCalls';
 import { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';
 
 const app = express();
@@ -38,6 +41,7 @@ app.use(express.urlencoded({ extended: false }));
 const serviceAccount = require('../adminsdk.json');
 const FIREBASE_PROJECT_ID = 'recent-chat-7fd34';
 const FIREBASE_DATA_ROOT = 'speakly';
+const HOST_FOLLOW_UP_MAX_LENGTH = 240;
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
@@ -83,6 +87,43 @@ async function getUserFcmToken(uid: string) {
   const token = typeof tokenData === 'string' ? tokenData : tokenData?.token;
 
   return typeof token === 'string' && token.trim() ? token.trim() : null;
+}
+
+async function deliverHostFollowUp(
+  recipientUid: string,
+  hostUid: string,
+  body: string,
+  profile: any,
+  callId?: string,
+) {
+  const token = await getUserFcmToken(recipientUid);
+  if (!token) return false;
+  const hostName =
+    String(profile?.tamilName || profile?.name || '').trim().slice(0, 100) ||
+    'Your host';
+  try {
+    await admin.messaging().send({
+      token,
+      notification: { title: hostName, body },
+      data: {
+        type: 'host_follow_up',
+        senderUid: hostUid,
+        senderName: hostName,
+        ...(callId ? { callId } : {}),
+      },
+      android: { priority: 'high' },
+      apns: { payload: { aps: { sound: 'default' } } },
+    });
+    return true;
+  } catch (error: any) {
+    if (
+      error?.code === 'messaging/registration-token-not-registered' ||
+      error?.code === 'messaging/invalid-registration-token'
+    ) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 app.post('/sendChatNotification', async (req: Request, res: Response) => {
@@ -234,7 +275,12 @@ app.post('/sendHostFollowUpNotification', async (req: Request, res: Response) =>
     const callerUid = typeof recipientUid === 'string' ? recipientUid.trim() : '';
     const historyId = typeof callId === 'string' ? callId.trim() : '';
     const body = typeof message === 'string' ? message.trim() : '';
-    if (!callerUid || !historyId || !body || body.length > 240) {
+    if (
+      !isDatabaseKey(callerUid) ||
+      !isDatabaseKey(historyId) ||
+      !body ||
+      body.length > HOST_FOLLOW_UP_MAX_LENGTH
+    ) {
       return res.status(400).json({ success: false, message: 'A caller and message of 240 characters or less are required' });
     }
 
@@ -246,23 +292,70 @@ app.post('/sendHostFollowUpNotification', async (req: Request, res: Response) =>
       return res.status(403).json({ success: false, message: 'This caller is not in your call history' });
     }
 
-    const fcmToken = await getUserFcmToken(callerUid);
-    if (!fcmToken) return res.status(200).json({ success: true, delivered: false });
     const hostSnapshot = await admin.database()
       .ref(`${FIREBASE_DATA_ROOT}/users/${hostUid}/profile`)
       .once('value');
-    const profile = hostSnapshot.val() || {};
-    const hostName = String(profile.tamilName || profile.name || 'Your host').trim();
-    await admin.messaging().send({
-      token: fcmToken,
-      notification: { title: hostName.slice(0, 100), body },
-      data: { type: 'host_follow_up', senderUid: hostUid, senderName: hostName, callId: historyId },
-      android: { priority: 'high' },
-      apns: { payload: { aps: { sound: 'default' } } },
-    });
-    return res.status(200).json({ success: true, delivered: true });
+    const delivered = await deliverHostFollowUp(
+      callerUid,
+      hostUid,
+      body,
+      hostSnapshot.val(),
+      historyId,
+    );
+    return res.status(200).json({ success: true, delivered });
   } catch (error) {
     logger.error('Send Host Follow Up Notification Error', error);
+    return res.status(500).json({ success: false, message: 'Unable to send notification' });
+  }
+});
+
+app.post('/admin/notifications/host', async (req: Request, res: Response) => {
+  const uid = await authenticatedUid(req).catch(() => null);
+  if (!uid) {
+    return res.status(401).json({ success: false, message: 'Sign in required' });
+  }
+
+  try {
+    await requireAdmin(uid);
+    const { hostUid, recipientUid, message } = req.body || {};
+    const body = typeof message === 'string' ? message.trim() : '';
+    if (
+      !isDatabaseKey(hostUid) ||
+      !isDatabaseKey(recipientUid) ||
+      hostUid === recipientUid ||
+      !body ||
+      body.length > HOST_FOLLOW_UP_MAX_LENGTH
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Select a host and a recipient and enter up to 240 characters.',
+      });
+    }
+
+    const host = admin.database().ref(`${FIREBASE_DATA_ROOT}/users/${hostUid}`);
+    const [hostAccess, profile] = await Promise.all([
+      host.child('isExpert').once('value'),
+      host.child('profile').once('value'),
+    ]);
+    if (hostAccess.val() !== true) {
+      return res.status(404).json({
+        success: false,
+        message: 'The selected host is no longer available.',
+      });
+    }
+
+    const delivered = await deliverHostFollowUp(
+      recipientUid,
+      hostUid,
+      body,
+      profile.val(),
+    );
+    return res.json({ success: true, delivered });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'FORBIDDEN') {
+      return res.status(403).json({ success: false, message: 'Admin access required' });
+    }
+    logger.error('Unable to send host notification for admin', error);
     return res.status(500).json({ success: false, message: 'Unable to send notification' });
   }
 });
@@ -297,6 +390,7 @@ app.get('/expert-compensation/me', getMyExpertCompensation);
 app.get('/admin/users/:uid/expert-compensation', getExpertCompensationForAdmin);
 app.put('/admin/users/:uid/expert-compensation', updateExpertCompensation);
 app.post('/calls/:callId/settle-expert-earnings', settleExpertEarnings);
+app.post('/admin/rooms/:roomId/calls/:callId/end', endCallForAdmin);
 app.post(
   '/admin/users/:uid/expert-approval-notification',
   notifyExpertApproval,
