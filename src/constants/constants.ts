@@ -5,6 +5,16 @@ export interface Avatar {
 
 export const SUPPORT_EMAIL = 'support@joinspeakly.com';
 
+/**
+ * Shared payment contact stored for Google accounts that have no verified
+ * phone. It is not the user's number and must never be used to identify them.
+ */
+export const GOOGLE_DEFAULT_PAYMENT_PHONE = '9999900000';
+
+export const isLegacyGooglePaymentPhone = (value: unknown) =>
+  (typeof value === 'string' || typeof value === 'number') &&
+  String(value).replace(/\D/g, '').slice(-10) === '8826520717';
+
 export const faqs = [
   {
     id: 1,

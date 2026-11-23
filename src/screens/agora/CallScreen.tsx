@@ -54,6 +54,8 @@ import {
   trackCallEnded,
   trackCallLifecycle,
   trackCallStarted,
+  trackMetaCallCompleted,
+  trackMetaFreeTrialStarted,
 } from '../../firebase/analytics';
 import type { CallFollowUpIntent } from '../../types/callFollowUp';
 import { CALL_RECHARGE_PROMPT_EVENT } from '../../utils/callRechargePrompt';
@@ -74,6 +76,11 @@ const BILLING_INTERVAL_MS = 60 * 1000;
 
 const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const { user } = useUser();
+  const signupOfferClaimedAt = user?.offers?.signupOffer?.claimedAt;
+  const signupOfferClaimedRef = useRef(Boolean(signupOfferClaimedAt));
+  useEffect(() => {
+    signupOfferClaimedRef.current = Boolean(signupOfferClaimedAt);
+  }, [signupOfferClaimedAt]);
   const { height: screenHeight, width: screenWidth } = useWindowDimensions();
   const compactLayout = screenHeight < 700 || screenWidth < 360;
 
@@ -142,6 +149,8 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const connectedRef = useRef(false);
   const callConnectedAtRef = useRef(0);
   const callEndTrackedRef = useRef(false);
+  const freeTrialTrackedRef = useRef(false);
+  const minuteChargedRef = useRef(false);
 
   const seconds = useRef(0);
 
@@ -187,7 +196,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       !connected ||
       gender !== 'male' ||
       !user?.uid ||
-      !user?.offers?.signupOffer?.claimedAt ||
+      !signupOfferClaimedAt ||
       !femaleUid
     )
       return;
@@ -234,6 +243,10 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)),
         );
         setShowFreeCallModal(true);
+        if (endsAt > Date.now() && !freeTrialTrackedRef.current) {
+          freeTrialTrackedRef.current = true;
+          trackMetaFreeTrialStarted(String(user.uid));
+        }
       });
     };
     configureFirstFreeCall().catch(error =>
@@ -248,7 +261,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     femaleUid,
     gender,
     user?.offers?.signupOffer?.amount,
-    user?.offers?.signupOffer?.claimedAt,
+    signupOfferClaimedAt,
     user?.uid,
   ]);
 
@@ -367,13 +380,25 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       callEndedRef.current = true;
       if (!callEndTrackedRef.current) {
         callEndTrackedRef.current = true;
+        const durationSeconds = callConnectedAtRef.current
+          ? Math.max(0, (Date.now() - callConnectedAtRef.current) / 1000)
+          : 0;
         trackCallEnded(
           isCaller ? 'caller' : 'expert',
-          callConnectedAtRef.current
-            ? Math.max(0, (Date.now() - callConnectedAtRef.current) / 1000)
-            : 0,
+          durationSeconds,
           endReason || (callConnectedAtRef.current ? 'normal' : 'not_connected'),
         );
+        const callerUid = auth().currentUser?.uid;
+        if (isCaller && callerUid && callConnectedAtRef.current) {
+          trackMetaCallCompleted({
+            uid: callerUid,
+            callId,
+            durationSeconds,
+            freeWindowActive: freeTrialTrackedRef.current,
+            signupOfferClaimed: signupOfferClaimedRef.current,
+            billed: minuteChargedRef.current,
+          });
+        }
       }
       peerRecoveryRef.current?.();
       peerRecoveryRef.current = null;
@@ -503,7 +528,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     billingChargeInProgressRef.current = true;
 
     try {
-      return await RoomService.chargeCallMinute(femaleUid);
+      const charged = await RoomService.chargeCallMinute(femaleUid);
+      if (charged) minuteChargedRef.current = true;
+      return charged;
     } finally {
       billingChargeInProgressRef.current = false;
     }

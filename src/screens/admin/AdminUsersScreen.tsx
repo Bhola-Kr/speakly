@@ -33,6 +33,8 @@ import {
   sendExpertApprovalNotification,
 } from '../../api/calls';
 import type { PaymentTransaction } from '../../api/api';
+import HostCallCompletionRate from '../../components/HostCallCompletionRate';
+import { HOST_CALL_COMPLETION_LIMIT } from '../../firebase/RoomService';
 
 type UserRecord = Record<string, any> & { uid?: string };
 type ExpertApplication = {
@@ -1195,67 +1197,50 @@ export const AdminUsersScreen = ({ navigation }: any) => {
     </View>
   );
 
-  const renderExpertActivity = () => (
-    <View style={styles.reviewSection}>
-      <View style={styles.reviewHeadingRow}>
-        <Text style={styles.reviewHeading}>Host activity history</Text>
-        <View style={styles.countBadge}>
-          <Text style={styles.countText}>{expertGroups.length}</Text>
-        </View>
-      </View>
-      {expertGroups.length === 0 ? (
-        <Text style={styles.noApplications}>
-          No activity has been recorded yet.
+  const renderExpertActivity = ({
+    item: expert,
+  }: {
+    item: ExpertActivityGroup;
+  }) => (
+    <TouchableOpacity
+      accessibilityRole="button"
+      style={styles.activityRow}
+      onPress={() => {
+        setExpertHistoryTab('activity');
+        setSelectedExpert(expert);
+      }}
+    >
+      <View
+        style={[
+          styles.activityDot,
+          expert.latestActivity.status === 'online' && styles.activityOnline,
+          expert.latestActivity.status === 'active' && styles.activityActive,
+        ]}
+      />
+      <View style={styles.activityCopy}>
+        <Text style={styles.activityName} numberOfLines={1}>
+          {expert.expertName}
         </Text>
-      ) : (
-        expertGroups.map(expert => (
-          <TouchableOpacity
-            key={expert.expertUid}
-            accessibilityRole="button"
-            style={styles.activityRow}
-            onPress={() => {
-              setExpertHistoryTab('activity');
-              setSelectedExpert(expert);
-            }}
-          >
-            <View
-              style={[
-                styles.activityDot,
-                expert.latestActivity.status === 'online' &&
-                  styles.activityOnline,
-                expert.latestActivity.status === 'active' &&
-                  styles.activityActive,
-              ]}
-            />
-            <View style={styles.activityCopy}>
-              <Text style={styles.activityName} numberOfLines={1}>
-                {expert.expertName}
-              </Text>
-              <Text style={styles.activityMeta} numberOfLines={1}>
-                {expert.phone} · {expert.latestActivity.status} ·{' '}
-                {expert.activities.length} events
-              </Text>
-            </View>
-            <Text style={styles.activityTime}>
-              {new Date(expert.latestActivity.createdAt).toLocaleString(
-                'en-IN',
-                {
-                  day: '2-digit',
-                  month: 'short',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                },
-              )}
-            </Text>
-            <MaterialCommunityIcons
-              name="chevron-right"
-              size={20}
-              color={Colors.placeholder}
-            />
-          </TouchableOpacity>
-        ))
-      )}
-    </View>
+        <Text style={styles.activityMeta} numberOfLines={1}>
+          {expert.phone} · {expert.latestActivity.status} ·{' '}
+          {expert.activities.length} events
+        </Text>
+        <HostCallCompletionRate uid={expert.expertUid} compact />
+      </View>
+      <Text style={styles.activityTime}>
+        {new Date(expert.latestActivity.createdAt).toLocaleString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        })}
+      </Text>
+      <MaterialCommunityIcons
+        name="chevron-right"
+        size={20}
+        color={Colors.placeholder}
+      />
+    </TouchableOpacity>
   );
 
   if (!allowed)
@@ -1412,69 +1397,99 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           </TouchableOpacity>
         ))}
       </View>
-      <FlatList
-        key={adminTab}
-        data={adminTab === 'users' ? displayedUsers : []}
-        keyExtractor={item => String(item.uid)}
-        renderItem={renderUser}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={styles.content}
-        onEndReached={() => {
-          if (adminTab === 'users' && !isSearching) loadUsers(true);
-        }}
-        onEndReachedThreshold={0.35}
-        ListHeaderComponent={
-          <>
-            {adminTab === 'withdrawals' && renderWithdrawals()}
-            {adminTab === 'activity' && renderExpertActivity()}
-            {adminTab === 'users' && (
-              <>
-                {renderApplications()}
-                <TextInput
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder="Search all users..."
-                  placeholderTextColor={Colors.placeholder}
-                  style={styles.searchInput}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  clearButtonMode="while-editing"
-                />
-                {error ? <Text style={styles.error}>{error}</Text> : null}
-                <View style={styles.resultInfo}>
-                  <Text style={styles.resultText}>
-                    {isSearching
-                      ? `${displayedUsers.length} matches`
-                      : `${users.length} users loaded`}
-                  </Text>
-                  {searching ? (
-                    <ActivityIndicator size="small" color={Colors.secondary} />
-                  ) : null}
+      {adminTab === 'activity' && (
+        <FlatList
+          data={expertGroups}
+          keyExtractor={expert => expert.expertUid}
+          renderItem={renderExpertActivity}
+          contentContainerStyle={styles.content}
+          ListHeaderComponent={
+            <View style={styles.reviewSection}>
+              <View style={styles.reviewHeadingRow}>
+                <Text style={styles.reviewHeading}>Host activity history</Text>
+                <View style={styles.countBadge}>
+                  <Text style={styles.countText}>{expertGroups.length}</Text>
                 </View>
-              </>
-            )}
-          </>
-        }
-        ListEmptyComponent={
-          adminTab !== 'users' ? null : loading || searching ? (
-            <ActivityIndicator color={Colors.secondary} style={styles.loader} />
-          ) : (
-            <Text style={styles.empty}>
-              {isSearching ? 'No users found.' : 'No users available.'}
+              </View>
+              {expertGroups.length > 0 && (
+                <Text style={styles.activityMeta}>
+                  Completion rate uses each host’s last{' '}
+                  {HOST_CALL_COMPLETION_LIMIT} calls.
+                </Text>
+              )}
+            </View>
+          }
+          ListEmptyComponent={
+            <Text style={styles.noApplications}>
+              No activity has been recorded yet.
             </Text>
-          )
-        }
-        ListFooterComponent={
-          adminTab !== 'users' ? null : loadingMore ? (
-            <ActivityIndicator
-              color={Colors.secondary}
-              style={styles.footerLoader}
-            />
-          ) : !isSearching && users.length > 0 && !hasMoreUsers ? (
-            <Text style={styles.endText}>All users loaded</Text>
-          ) : null
-        }
-      />
+          }
+        />
+      )}
+      {adminTab !== 'activity' && (
+        <FlatList
+          key={adminTab}
+          data={adminTab === 'users' ? displayedUsers : []}
+          keyExtractor={item => String(item.uid)}
+          renderItem={renderUser}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.content}
+          onEndReached={() => {
+            if (adminTab === 'users' && !isSearching) loadUsers(true);
+          }}
+          onEndReachedThreshold={0.35}
+          ListHeaderComponent={
+            <>
+              {adminTab === 'withdrawals' && renderWithdrawals()}
+              {adminTab === 'users' && (
+                <>
+                  {renderApplications()}
+                  <TextInput
+                    value={query}
+                    onChangeText={setQuery}
+                    placeholder="Search all users..."
+                    placeholderTextColor={Colors.placeholder}
+                    style={styles.searchInput}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    clearButtonMode="while-editing"
+                  />
+                  {error ? <Text style={styles.error}>{error}</Text> : null}
+                  <View style={styles.resultInfo}>
+                    <Text style={styles.resultText}>
+                      {isSearching
+                        ? `${displayedUsers.length} matches`
+                        : `${users.length} users loaded`}
+                    </Text>
+                    {searching ? (
+                      <ActivityIndicator size="small" color={Colors.secondary} />
+                    ) : null}
+                  </View>
+                </>
+              )}
+            </>
+          }
+          ListEmptyComponent={
+            adminTab !== 'users' ? null : loading || searching ? (
+              <ActivityIndicator color={Colors.secondary} style={styles.loader} />
+            ) : (
+              <Text style={styles.empty}>
+                {isSearching ? 'No users found.' : 'No users available.'}
+              </Text>
+            )
+          }
+          ListFooterComponent={
+            adminTab !== 'users' ? null : loadingMore ? (
+              <ActivityIndicator
+                color={Colors.secondary}
+                style={styles.footerLoader}
+              />
+            ) : !isSearching && users.length > 0 && !hasMoreUsers ? (
+              <Text style={styles.endText}>All users loaded</Text>
+            ) : null
+          }
+        />
+      )}
 
       <Modal
         visible={Boolean(selectedUid && editingUser)}
@@ -1850,6 +1865,10 @@ export const AdminUsersScreen = ({ navigation }: any) => {
                 </View>
               </View>
 
+              <View style={styles.expertCompletionSection}>
+                <HostCallCompletionRate uid={selectedExpert.expertUid} />
+              </View>
+
               <View
                 accessibilityRole="tablist"
                 style={styles.expertHistoryTabs}
@@ -2201,6 +2220,7 @@ const styles = StyleSheet.create({
     textAlign: 'right',
   },
   expertHistoryContent: { padding: 16, paddingBottom: 40 },
+  expertCompletionSection: { marginTop: 12 },
   expertSummaryCard: {
     padding: 18,
     borderRadius: 16,

@@ -38,6 +38,8 @@ const palette = {
   offlineSurface: '#F3F4F6',
 
   success: '#15803D',
+  info: '#1D4ED8',
+  infoSurface: '#EAF2FF',
   successStrong: '#16A34A',
   successStrongSurface: '#EAF8EF',
   warning: '#B45309',

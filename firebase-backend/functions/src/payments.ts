@@ -22,7 +22,8 @@ const RAZORPAY_WEBHOOK_SECRET = 'dc48bc67e925117c28d68cd5a799e3f4180f4410e5caa69
 const DATA_ROOT = 'speakly';
 const PAYMENT_ROOT = `${DATA_ROOT}/payments`;
 const RECONCILE_LIMIT = 50;
-const GOOGLE_DEFAULT_PAYMENT_PHONE = '8826520717';
+const GOOGLE_DEFAULT_PAYMENT_PHONE = '9999900000';
+const LEGACY_GOOGLE_PAYMENT_PHONE = '8826520717';
 
 type PaymentGateway = 'payu' | 'razorpay';
 
@@ -142,21 +143,39 @@ const normalizePhone = (value: unknown) =>
     .replace(/\D/g, '')
     .slice(-10);
 
+const isGooglePaymentPlaceholder = (phone: string) =>
+  phone === GOOGLE_DEFAULT_PAYMENT_PHONE ||
+  phone === LEGACY_GOOGLE_PAYMENT_PHONE;
+
+const needsGooglePaymentPhone = (user: any) => {
+  const phones = [user.phone, user.profile?.phone].map(normalizePhone);
+  return (
+    phones.every(
+      phone => phone.length !== 10 || isGooglePaymentPlaceholder(phone),
+    ) &&
+    phones.some(phone => phone !== GOOGLE_DEFAULT_PAYMENT_PHONE)
+  );
+};
+
 const paymentCustomer = (
   uid: string,
   user: any,
   authUser: admin.auth.UserRecord,
 ): PaymentCustomer => {
   const providers = authUser.providerData.map(provider => provider.providerId);
-  const storedPhone = [user.phone, user.profile?.phone, authUser.phoneNumber]
+  const isGoogleAccount = providers.includes('google.com');
+  const verifiedPhone = normalizePhone(authUser.phoneNumber);
+  const storedPhone = [user.phone, user.profile?.phone]
     .map(normalizePhone)
-    .find(candidate => candidate.length === 10);
+    .find(
+      candidate =>
+        candidate.length === 10 &&
+        (!isGoogleAccount || !isGooglePaymentPlaceholder(candidate)),
+    );
   const phone =
-    storedPhone
-      ? storedPhone
-      : providers.includes('google.com')
-        ? GOOGLE_DEFAULT_PAYMENT_PHONE
-        : '';
+    storedPhone ||
+    (verifiedPhone.length === 10 ? verifiedPhone : '') ||
+    (isGoogleAccount ? GOOGLE_DEFAULT_PAYMENT_PHONE : '');
   const name = String(
     user.profile?.name ||
       user.profile?.tamilName ||
@@ -186,12 +205,9 @@ const persistGooglePaymentPhone = async (
   const isGoogleAccount = customer.authProvider
     .split(',')
     .includes('google.com');
-  const storedPhone = [user.phone, user.profile?.phone]
-    .map(normalizePhone)
-    .find(candidate => candidate.length === 10);
   if (
     !isGoogleAccount ||
-    storedPhone !== undefined ||
+    !needsGooglePaymentPhone(user) ||
     customer.phone !== GOOGLE_DEFAULT_PAYMENT_PHONE
   ) {
     return;
@@ -201,11 +217,7 @@ const persistGooglePaymentPhone = async (
     .database()
     .ref(`${DATA_ROOT}/users/${uid}`)
     .transaction((current: any) => {
-      if (!current) return;
-      const currentPhone = [current.phone, current.profile?.phone]
-        .map(normalizePhone)
-        .find(candidate => candidate.length === 10);
-      if (currentPhone) return;
+      if (!current || !needsGooglePaymentPhone(current)) return;
       return {
         ...current,
         phone: GOOGLE_DEFAULT_PAYMENT_PHONE,

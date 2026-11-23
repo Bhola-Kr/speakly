@@ -9,6 +9,12 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FEMALE_AVAILABILITY_KEY = 'femaleAvailabilityEnabled';
+export const HOST_CALL_COMPLETION_LIMIT = 50;
+
+export type HostCallCompletion = {
+  completed: number;
+  missed: number;
+};
 
 export type RoomStatus =
   | 'offline'
@@ -822,6 +828,37 @@ class RoomService {
     });
 
     return () => ref.off('value', listener);
+  }
+
+  listenHostCallCompletion(
+    uid: string,
+    onChange: (completion: HostCallCompletion) => void,
+    onError: (error: Error) => void,
+  ) {
+    const query = database()
+      .ref(`callHistory/${uid}`)
+      .orderByChild('startedAt')
+      .limitToLast(HOST_CALL_COMPLETION_LIMIT);
+
+    const listener = query.on(
+      'value',
+      snapshot => {
+        let completed = 0;
+        let missed = 0;
+
+        snapshot.forEach(child => {
+          const status = child.val()?.status;
+          if (status === 'Completed') completed++;
+          if (status === 'Missed') missed++;
+          return false;
+        });
+
+        onChange({ completed, missed });
+      },
+      onError,
+    );
+
+    return () => query.off('value', listener);
   }
 
   async blockUser(blockerUid: string, blockedUid: string) {

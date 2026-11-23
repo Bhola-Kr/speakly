@@ -26,6 +26,7 @@ import {
 } from '../firebase/expertEarnings';
 import Colors from '../constants/colors';
 import { copy } from '../constants/strings';
+import HostCallCompletionRate from '../components/HostCallCompletionRate';
 
 const COLORS = {
   background: Colors.background,
@@ -342,6 +343,12 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
           </Text>
         </View>
 
+        {user?.uid && (
+          <View style={styles.completionSection}>
+            <HostCallCompletionRate uid={user.uid} />
+          </View>
+        )}
+
         <View style={styles.earningsCard}>
           <View style={styles.earningsHeader}>
             <View>
@@ -512,6 +519,10 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
     textAlign: 'center',
+  },
+  completionSection: {
+    marginHorizontal: 20,
+    marginBottom: 16,
   },
   earningsCard: {
     marginHorizontal: 20,

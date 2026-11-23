@@ -37,6 +37,7 @@ import type { PaymentGateway } from '../../firebase/paymentGateways';
 import { copy } from '../../constants/strings';
 import {
   trackCheckoutStarted,
+  trackMetaCheckoutOpened,
   trackPaymentSuccess,
 } from '../../firebase/analytics';
 import type { CallFollowUpIntent } from '../../types/callFollowUp';
@@ -58,9 +59,20 @@ const WalletScreen = ({ navigation, route }: any) => {
   const [paymentGateway, setPaymentGateway] =
     useState<PaymentGateway>('razorpay');
   const autoCheckoutStartedRef = useRef(false);
+  const checkoutOpenedTrackedRef = useRef(false);
   const followUpIntent = route?.params?.followUpIntent as
     | CallFollowUpIntent
     | undefined;
+
+  // Meta InitiatedCheckout: once per opening of this screen, valued at the
+  // pack pre-selected when the recharge amounts load.
+  useEffect(() => {
+    if (checkoutOpenedTrackedRef.current || loadingPacks || !selectedPack) {
+      return;
+    }
+    checkoutOpenedTrackedRef.current = true;
+    trackMetaCheckoutOpened(Number(selectedPack.amount));
+  }, [loadingPacks, selectedPack]);
 
   useEffect(() => {
     const unsubscribe = listenActivePaymentGateways(
@@ -208,7 +220,7 @@ const WalletScreen = ({ navigation, route }: any) => {
     if (!selectedPack || paying) return;
     try {
       setPaying(true);
-      trackCheckoutStarted(selectedPack.amount, totalReceive, paymentGateway);
+      trackCheckoutStarted(selectedPack.amount, totalReceive);
       const currentGateways = await getActivePaymentGateways();
       setActivePaymentGateways(currentGateways);
       if (!currentGateways.includes(paymentGateway)) {

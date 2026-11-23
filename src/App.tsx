@@ -66,8 +66,13 @@ import { databaseRef } from './firebase/firebase';
 import AppAlert from './components/AppAlert';
 import HomeScreen from './screens/home/HomeScreen';
 import {
+  clearMetaUser,
+  ensureMetaPurchaseBaseline,
   identifyAnalyticsUser,
+  identifyMetaUser,
   initializeMetaAppEvents,
+  metaUserSourceFromRecord,
+  reportConfirmedMetaPurchases,
   trackScreenView,
 } from './firebase/analytics';
 
@@ -280,6 +285,32 @@ Thank you.`);
       user.isExpert === true ? 'expert' : 'caller',
     );
   }, [user?.isExpert, user?.uid]);
+
+  // Meta user data on app start for a signed-in user, refreshed when the
+  // profile gains an email, phone or real name. Cleared when the session ends.
+  const { email: metaEmail, phone: metaPhone, name: metaName } =
+    metaUserSourceFromRecord(user);
+  React.useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) {
+      clearMetaUser();
+      return;
+    }
+    identifyMetaUser(String(uid), {
+      email: metaEmail,
+      phone: metaPhone,
+      name: metaName,
+    });
+  }, [metaEmail, metaName, metaPhone, user?.uid]);
+
+  // Meta Purchase / FirstPurchase from server-confirmed payment history.
+  const callerUid = user?.uid && user?.isExpert !== true ? String(user.uid) : '';
+  React.useEffect(() => {
+    if (callerUid) ensureMetaPurchaseBaseline(callerUid);
+  }, [callerUid]);
+  React.useEffect(() => {
+    if (callerUid) reportConfirmedMetaPurchases(callerUid, user?.paymentHistory);
+  }, [callerUid, user?.paymentHistory]);
 
   React.useEffect(() => {
     trackScreenView(activeScreen);

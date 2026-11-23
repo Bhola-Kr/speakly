@@ -6,9 +6,14 @@ import {
 } from '@react-native-google-signin/google-signin';
 import { fetchFirebaseToken } from '../api/calls';
 import { Alert } from 'react-native';
-import { normalizeCallRate } from '../constants/constants';
+import {
+  GOOGLE_DEFAULT_PAYMENT_PHONE,
+  isLegacyGooglePaymentPhone,
+  normalizeCallRate,
+} from '../constants/constants';
 import { unregisterPushNotifications } from '../notifications/pushNotifications';
 import RoomService from './RoomService';
+import { clearMetaUser } from './analytics';
 import { databaseRef } from './firebase';
 
 export type UpdateProfileData = {
@@ -35,7 +40,11 @@ export type VerificationData = {
 };
 
 const ACCOUNT_DELETION_DELAY_MS = 15 * 24 * 60 * 60 * 1000;
-const GOOGLE_DEFAULT_PAYMENT_PHONE = '8826520717';
+
+const googlePaymentPhone = (
+  stored: unknown,
+  fallback = GOOGLE_DEFAULT_PAYMENT_PHONE,
+) => (stored && !isLegacyGooglePaymentPhone(stored) ? stored : fallback);
 
 class AuthData {
   confirmation: any = null;
@@ -66,12 +75,11 @@ class AuthData {
           if (!current) return;
           return {
             ...current,
-            phone: current.phone || GOOGLE_DEFAULT_PAYMENT_PHONE,
+            phone: googlePaymentPhone(current.phone),
             email: current.email || result.user.email || '',
             profile: {
               ...(current.profile || {}),
-              phone:
-                current.profile?.phone || GOOGLE_DEFAULT_PAYMENT_PHONE,
+              phone: googlePaymentPhone(current.profile?.phone),
               email: current.profile?.email || result.user.email || '',
             },
             verification: {
@@ -154,11 +162,13 @@ class AuthData {
       const isNewAccount = !currentUser;
       const existing = currentUser || {};
       const profile = existing.profile || {};
+      const phoneForRecord = (stored: unknown) =>
+        isGoogleAccount ? googlePaymentPhone(stored, phone) : stored || phone;
 
       return {
         ...existing,
         uid,
-        phone: existing.phone || phone,
+        phone: phoneForRecord(existing.phone),
         email: existing.email || email,
         createdAt: existing.createdAt || now,
         lastSeen: now,
@@ -177,7 +187,7 @@ class AuthData {
           ...profile,
           price: normalizeCallRate(profile.price),
           uid,
-          phone: profile.phone || phone,
+          phone: phoneForRecord(profile.phone),
           email: profile.email || email,
           gender,
           role: existing.profile?.role || role,
@@ -226,6 +236,7 @@ class AuthData {
     }
     await unregisterPushNotifications();
     await auth().signOut();
+    clearMetaUser();
     if (GoogleSignin.hasPreviousSignIn()) {
       await GoogleSignin.signOut().catch(() => null);
     }

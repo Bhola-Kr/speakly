@@ -20,6 +20,7 @@ import {
   createAnonymousNameFromPhone,
 } from '../../utils/profileValidation';
 import {
+  metaUserSourceFromRecord,
   trackGuestAuthentication,
   trackLoginModalEvent,
 } from '../../firebase/analytics';
@@ -121,6 +122,7 @@ const GuestLoginModal = ({
         existing?.isExpert === true,
         'phone_otp',
         isNewUser,
+        { ...metaUserSourceFromRecord(existing), phone: `91${phone}` },
       );
       await onAuthenticated(existing?.isExpert === true);
     } catch (error: any) {
@@ -160,11 +162,17 @@ const GuestLoginModal = ({
           supportedLanguages: ['English'],
         });
       }
+      const record = metaUserSourceFromRecord(existing);
       trackGuestAuthentication(
         firebaseUser.uid,
         existing?.isExpert === true,
         'google',
         isNewUser,
+        {
+          ...record,
+          email: firebaseUser.email || record.email,
+          name: record.name || firebaseUser.displayName,
+        },
       );
       await onAuthenticated(existing?.isExpert === true);
     } catch (error: any) {
