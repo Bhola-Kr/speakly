@@ -50,7 +50,7 @@ export const endCallForAdmin = async (req: Request, res: Response) => {
     if (remainingWait > 0) {
       await new Promise(resolve => setTimeout(resolve, remainingWait));
     }
-    await finalizeEndedCall(roomId, room, terminatedAt).catch(error =>
+    await finalizeEndedCall(roomId, room).catch(error =>
       logger.error('Call ended but settlement needs retry', {
         roomId,
         callId,

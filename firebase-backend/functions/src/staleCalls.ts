@@ -1,7 +1,10 @@
 import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
-import { creditExpertEarningsForCall } from './expertCompensation.js';
+import {
+  isTerminalVerifiedRoom,
+  markVerifiedCallEnded,
+} from './verifiedCalls.js';
 
 const DATA_ROOT = 'speakly';
 const STALE_CALL_GRACE_MS = 75 * 1000;
@@ -32,16 +35,7 @@ const hasCallParticipants = (room: any, expertUid: string) =>
   room.male.uid !== expertUid &&
   room.female?.uid === expertUid;
 
-const normalizeRate = (value: unknown) => {
-  const rate = Number(value);
-  return Number.isFinite(rate) && rate > 0 ? rate : 5;
-};
-
-export const finalizeEndedCall = async (
-  expertUid: string,
-  endedRoom: any,
-  endedAt: number,
-) => {
+export const finalizeEndedCall = async (expertUid: string, endedRoom: any) => {
   const callId = String(endedRoom.currentCallId || '');
   const database = admin.database();
   const roomRef = database.ref(`${DATA_ROOT}/rooms/${expertUid}`);
@@ -65,37 +59,7 @@ export const finalizeEndedCall = async (
       );
   }
   const validCall = hasCallParticipants(endedRoom, expertUid);
-  if (validCall) {
-    const rate = normalizeRate(endedRoom.callRatePerMinute);
-    const recordedAmount = Number(endedRoom.chargedAmount || 0);
-    const amount = Number.isFinite(recordedAmount)
-      ? Math.floor(Math.max(0, recordedAmount) / rate) * rate
-      : 0;
-    const history = {
-      callId,
-      startedAt:
-        timestamp(endedRoom.callStartedAt) ||
-        timestamp(endedRoom.callRequestedAt) ||
-        endedAt,
-      endedAt,
-      duration: (amount / rate) * 60 * 1000,
-      amount,
-      callRatePerMinute: rate,
-      status: amount > 0 ? 'Completed' : 'Missed',
-      maleInfo: endedRoom.male,
-      femaleInfo: endedRoom.female,
-    };
-
-    const historyUpdates: Record<string, unknown> = {};
-    for (const uid of [endedRoom.male.uid, expertUid]) {
-      for (const [field, value] of Object.entries(history)) {
-        historyUpdates[`${DATA_ROOT}/callHistory/${uid}/${callId}/${field}`] =
-          value;
-      }
-    }
-    await database.ref().update(historyUpdates);
-    await creditExpertEarningsForCall(callId, history);
-  }
+  if (validCall) await markVerifiedCallEnded(callId, expertUid);
   await roomRef.transaction((current: any) => {
     if (current === null) return null;
     if (
@@ -136,7 +100,7 @@ export const cleanupStaleCalls = onSchedule(
 
     const roomsToProcess = Object.entries(roomsSnapshot.val() || {}).filter(
       ([, room]: [string, any]) =>
-        room?.status === 'active' ||
+        ['calling', 'ringing', 'accepted', 'active'].includes(room?.status) ||
         (room?.status === 'ended' && room?.callSettled === false),
     );
 
@@ -148,11 +112,18 @@ export const cleanupStaleCalls = onSchedule(
         let endedAt = timestamp(room.updatedAt) || now;
         if (room.status === 'ended' && now - endedAt < 1000) continue;
         const roomRef = admin.database().ref(`${DATA_ROOT}/rooms/${expertUid}`);
-        if (room.status === 'active') {
+        if (room.status !== 'ended') {
           const valid = hasCallParticipants(room, expertUid);
           const progress = latestProgress(room, now);
           const idleMs = now - progress;
-          if (valid && idleMs <= CALL_IDLE_TIMEOUT_MS) {
+          const terminal = await isTerminalVerifiedRoom(
+            callId,
+            expertUid,
+            room.agora?.channelName,
+            now,
+          );
+          if (!terminal && valid && idleMs <= CALL_IDLE_TIMEOUT_MS) {
+            if (room.status !== 'active') continue;
             if (idleMs <= STALE_CALL_GRACE_MS) continue;
             const presence = await admin
               .database()
@@ -171,9 +142,10 @@ export const cleanupStaleCalls = onSchedule(
             if (current === null) return null;
             if (
               !current ||
-              current.status !== 'active' ||
+              current.status !== room.status ||
               current.currentCallId !== room.currentCallId ||
-              (hasCallParticipants(current, expertUid) &&
+              (!terminal &&
+                hasCallParticipants(current, expertUid) &&
                 (!valid || latestProgress(current, now) !== progress))
             ) {
               return;
@@ -190,7 +162,7 @@ export const cleanupStaleCalls = onSchedule(
           if (!endedRoom) continue;
         }
 
-        await finalizeEndedCall(expertUid, endedRoom, endedAt);
+        await finalizeEndedCall(expertUid, endedRoom);
       } catch (error) {
         logger.error('Unable to finalize stale call', { callId, error });
       }

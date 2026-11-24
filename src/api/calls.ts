@@ -8,9 +8,6 @@ export const fetchExpertCompensationForAdmin = (uid: string) =>
 export const saveExpertCompensation = (uid: string, rate: number) =>
   Api.updateExpertCompensation(uid, rate);
 
-export const settleExpertCallEarnings = (callId: string) =>
-  Api.settleExpertEarnings(callId);
-
 export const endCallForAdmin = (roomId: string, callId: string) =>
   Api.endCallForAdmin(roomId, callId);
 
@@ -42,27 +39,6 @@ export interface ResendOtpResponse {
 export interface VerifyOtpResponse {
   success: boolean;
   message: string;
-  uid: string;
-  token: string;
-}
-
-export interface AgoraTokenResponse {
-  success: boolean;
-  appId: string;
-  channelName: string;
-  expiresAt: number;
-  male: {
-    uid: number;
-    token: string;
-  };
-  female: {
-    uid: number;
-    token: string;
-  };
-}
-
-export interface FirebaseTokenResponse {
-  success: boolean;
   uid: string;
   token: string;
 }
@@ -145,33 +121,7 @@ export const sendHostNotificationForAdmin = (payload: {
 // AGORA TOKEN
 // ============================================
 
-export const fetchAgoraToken = async (
-  channelName?: string,
-): Promise<AgoraTokenResponse> => {
-  try {
-    const response = await Api.generateAgoraToken(channelName);
 
-    return response as unknown as AgoraTokenResponse;
-  } catch (error) {
-    console.log('fetchAgoraToken Error:', error);
-    throw error;
-  }
-};
-
-// ============================================
-// FIREBASE TOKEN
-// ============================================
-
-export const fetchFirebaseToken = async (phone: string): Promise<string> => {
-  try {
-    const response = await Api.generateFirebaseToken(phone);
-
-    return response.token;
-  } catch (error) {
-    console.log('fetchFirebaseToken Error:', error);
-    throw error;
-  }
-};
 
 export const fetchRechargePacks = async () => {
   try {

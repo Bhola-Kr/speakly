@@ -1,11 +1,10 @@
 import auth from '@react-native-firebase/auth';
+import Api from '../api/api';
 import firebaseDatabase from '@react-native-firebase/database';
 import { scopedDatabase as database } from './firebase';
 import { normalizeCallRate } from '../constants/constants';
 import {
-  fetchAgoraToken,
   sendIncomingCallPush,
-  settleExpertCallEarnings,
 } from '../api/calls';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -223,7 +222,6 @@ class RoomService {
   private async setOnline() {
     const firebaseUser = this.getCurrentUser();
     const user = await this.getUser(firebaseUser?.uid);
-    const agoraRes = await fetchAgoraToken();
     const tamilName = String(user?.profile?.tamilName || '').trim();
 
     const room: Room = {
@@ -251,8 +249,8 @@ class RoomService {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       agora: {
-        male: agoraRes.male,
-        female: agoraRes.female,
+        male: { uid: 0, token: '' },
+        female: { uid: 0, token: '' },
       },
     };
 
@@ -361,11 +359,7 @@ class RoomService {
     if (blocked) {
       throw new Error('You are blocked by this user.');
     }
-    const [male, female] = await Promise.all([
-      this.getUser(firebaseUser.uid),
-      this.getUser(femaleUid),
-    ]);
-    const callRatePerMinute = normalizeCallRate(female?.profile?.price);
+    const male = await this.getUser(firebaseUser.uid);
     const roomRef = database().ref(`rooms/${femaleUid}`);
 
     // Load the server room before starting the transaction. On a male user's
@@ -381,7 +375,8 @@ class RoomService {
     if (!callId) {
       throw new Error('Unable to create call.');
     }
-    const agoraRes = await fetchAgoraToken(`call_${callId}`);
+    const verified = await Api.createVerifiedCall(callId, femaleUid);
+    const callRatePerMinute = verified.rate;
 
     let transactionInvocationCount = 0;
 
@@ -434,9 +429,9 @@ class RoomService {
       };
       room.callRatePerMinute = callRatePerMinute;
       room.agora = {
-        channelName: agoraRes.channelName,
-        male: agoraRes.male,
-        female: agoraRes.female,
+        channelName: verified.channelName,
+        male: { uid: verified.callerRtcUid, token: '' },
+        female: { uid: verified.hostRtcUid, token: '' },
       };
 
       room.updatedAt = Date.now();
@@ -564,7 +559,8 @@ class RoomService {
     });
 
     if (transaction.committed) {
-      await this.saveCallHistory(transaction.snapshot.val() as Room);
+      const callId = transaction.snapshot.val()?.currentCallId;
+      if (callId) this.requestVerifiedClose(callId);
       this.scheduleRoomReset(femaleUid, 'men_rejected');
     }
   }
@@ -613,68 +609,15 @@ class RoomService {
     await presenceRef.remove();
   }
 
-  async chargeCallMinute(femaleUid: string, callId: string): Promise<boolean> {
-    const firebaseUser = this.getCurrentUser();
-    const roomRef = database().ref(`rooms/${femaleUid}`);
-    const roomSnapshot = await roomRef.once('value');
-    const room = roomSnapshot.val() as Room | null;
-    const now = Date.now();
+  async chargeCallMinute(callId: string): Promise<boolean> {
+    if (!callId) return false;
+    return (await Api.chargeVerifiedCall(callId)).charged;
+  }
 
-    if (
-      !room ||
-      room.status !== 'active' ||
-      room.currentCallId !== callId ||
-      room.male?.uid !== firebaseUser.uid ||
-      now - getCallProgressTime(room, now) > CALL_IDLE_TIMEOUT_MS
-    ) {
-      return false;
-    }
-    const callRatePerMinute = normalizeCallRate(room.callRatePerMinute);
-
-    const walletTransaction = await database()
-      .ref(`users/${firebaseUser.uid}/wallet/balance`)
-      .transaction(balance => {
-        const currentBalance = Number(balance || 0);
-
-        if (currentBalance < callRatePerMinute) {
-          return;
-        }
-
-        return currentBalance - callRatePerMinute;
-      });
-
-    if (!walletTransaction.committed) {
-      return false;
-    }
-
-    const billingUpdate = await roomRef.transaction(currentRoom => {
-      if (
-        !currentRoom ||
-        currentRoom.status !== 'active' ||
-        currentRoom.currentCallId !== room.currentCallId ||
-        currentRoom.male?.uid !== firebaseUser.uid
-      ) {
-        return;
-      }
-
-      return {
-        ...currentRoom,
-        chargedAmount:
-          Number(currentRoom.chargedAmount || 0) + callRatePerMinute,
-        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
-      };
-    });
-
-    if (!billingUpdate.committed) {
-      await database()
-        .ref(`users/${firebaseUser.uid}/wallet/balance`)
-        .transaction(balance => Number(balance || 0) + callRatePerMinute);
-      return false;
-    }
-
-    // A successful charge pays for the upcoming minute, even when it consumes
-    // the final balance. The next charge attempt will end the call.
-    return true;
+  private requestVerifiedClose(callId: string) {
+    Api.closeVerifiedCall(callId).catch(error =>
+      console.warn('Unable to close verified call:', error),
+    );
   }
 
   async endCall(femaleUid: string, callId: string) {
@@ -708,65 +651,11 @@ class RoomService {
     this.restoreHostStatusAfterCall(femaleUid).catch(error =>
       console.warn('Unable to restore host status after call:', error),
     );
-    try {
-      await this.saveCallHistory(room, endedAt);
-    } finally {
-      // Keep the terminal state briefly so both participants receive it.
-      this.scheduleRoomReset(femaleUid, 'ended', callId);
-    }
-    this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(error =>
-      console.warn('Unable to record expert activity:', error),
+    this.requestVerifiedClose(callId);
+    this.scheduleRoomReset(femaleUid, 'ended', callId);
+    this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(
+      error => console.warn('Unable to record expert activity:', error),
     );
-  }
-
-  async saveCallHistory(room: Room, endedAt: number = Date.now()) {
-    if (!room.currentCallId) {
-      return;
-    }
-
-    // Only wallet debits recorded while the room was active are billable.
-    // Clamp malformed or stale values to whole call minutes at the snapshotted
-    // rate, and derive history duration from those billed minutes.
-    const rate = normalizeCallRate(room.callRatePerMinute);
-    const recordedAmount = Number(room.chargedAmount);
-    const amount =
-      Number.isFinite(recordedAmount) && recordedAmount > 0
-        ? Math.floor(recordedAmount / rate) * rate
-        : 0;
-    const duration = (amount / rate) * 60 * 1000;
-
-    const history = {
-      callId: room.currentCallId,
-      startedAt:
-        room.callRequestedAt ||
-        room.callStartedAt ||
-        room.updatedAt ||
-        room.createdAt,
-      endedAt,
-      duration,
-      amount,
-      callRatePerMinute: rate,
-      status: duration === 0 ? 'Missed' : 'Completed',
-      maleInfo: room.male,
-      femaleInfo: room.female,
-    };
-
-    const updates: Record<string, any> = {};
-
-    // Save to male history
-    updates[`callHistory/${room?.male?.uid}/${room.currentCallId}`] = history;
-
-    // Save to female history
-    updates[`callHistory/${room?.female?.uid}/${room.currentCallId}`] = history;
-
-    await database().ref().update(updates);
-
-    if (amount > 0 && room.female?.uid && room.currentCallId) {
-      settleExpertCallEarnings(room.currentCallId).catch(error =>
-        console.warn('Unable to settle expert earnings:', error),
-      );
-    }
-
   }
 
   async getCallHistory() {

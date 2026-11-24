@@ -314,8 +314,8 @@ const toDirectoryUser = (user: UserRecord): UserRecord => ({
     ? { language: user.expertApplication.language }
     : undefined,
   expertEarnings: {
-    available: user.expertEarnings?.available,
-    total: user.expertEarnings?.total,
+    verifiedAvailable: user.expertEarnings?.verifiedAvailable,
+    verifiedTotal: user.expertEarnings?.verifiedTotal,
   },
 });
 
@@ -545,14 +545,14 @@ export const AdminUsersScreen = ({ navigation }: any) => {
     if (!allowed) return;
     const withdrawalRef = database()
       .ref('withdrawalRequests')
-      .orderByChild('status')
+      .orderByChild('verifiedStatus')
       .equalTo('pending')
       .limitToFirst(ADMIN_QUEUE_LIMIT);
     const withdrawalListener = withdrawalRef.on('value', snapshot => {
       const requests: WithdrawalRequest[] = [];
       snapshot.forEach((child: any) => {
         const value = child.val();
-        if (value?.status === 'pending') {
+        if (value?.verified === true && value.status === 'pending') {
           requests.push({ ...value, id: child.key || value.id });
         }
         return false;
@@ -1356,8 +1356,8 @@ export const AdminUsersScreen = ({ navigation }: any) => {
       item.isExpert === true ||
       item.profile?.role === 'expert' ||
       Boolean(item.expertApplication);
-    const availableEarnings = formatEarning(item.expertEarnings?.available);
-    const totalEarnings = formatEarning(item.expertEarnings?.total);
+    const availableEarnings = formatEarning(item.expertEarnings?.verifiedAvailable);
+    const totalEarnings = formatEarning(item.expertEarnings?.verifiedTotal);
     const currentBalance = Number(item.wallet?.balance ?? 0);
     return (
       <TouchableOpacity style={styles.userRow} onPress={() => selectUser(item)}>

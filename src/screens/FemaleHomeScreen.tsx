@@ -47,6 +47,18 @@ interface Props {
   navigation: any;
 }
 
+const readEarningsAmount = (value: unknown) => {
+  const amount =
+    typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  return Number.isFinite(amount) && amount > 0 ? amount : 0;
+};
+
+const formatEarnings = (value: unknown) =>
+  readEarningsAmount(value).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
 const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
   const [goingOnline, setGoingOnline] = useState(false);
   const [requestingWithdrawal, setRequestingWithdrawal] = useState(false);
@@ -64,9 +76,20 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
     tamilName && englishName && tamilName !== englishName,
   );
   const isOnline = user?.profile?.status === 'online';
-  const totalEarnings = Number(user?.expertEarnings?.total || 0);
-  const availableEarnings = Number(user?.expertEarnings?.available || 0);
-  const pendingWithdrawal = user?.expertEarnings?.pendingWithdrawal;
+  const earnings = user?.expertEarnings;
+  const recordedTotal = readEarningsAmount(earnings?.total);
+  const recordedBalance = readEarningsAmount(earnings?.available);
+  const totalEarnings = readEarningsAmount(earnings?.verifiedTotal);
+  const availableEarnings = readEarningsAmount(earnings?.verifiedAvailable);
+  const pendingWithdrawal = earnings?.verifiedPendingWithdrawal;
+  const earlierWithdrawal = earnings?.pendingWithdrawal;
+  const hasVerifiedEarnings =
+    earnings?.verifiedTotal != null ||
+    earnings?.verifiedAvailable != null ||
+    Boolean(pendingWithdrawal?.id);
+  const hasEarlierEarnings = recordedTotal > 0 || recordedBalance > 0;
+  const canWithdraw =
+    availableEarnings >= minimumWithdrawalAmount && !pendingWithdrawal?.id;
 
   const ensureFullScreenCallPermission = useCallback(async () => {
     if (Platform.OS !== 'android' || Number(Platform.Version) < 34) return true;
@@ -138,7 +161,7 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
   );
 
   const requestWithdrawal = async () => {
-    if (requestingWithdrawal) return;
+    if (requestingWithdrawal || !canWithdraw) return;
     try {
       setRequestingWithdrawal(true);
       const request = await requestExpertWithdrawal();
@@ -351,13 +374,22 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
 
         <View style={styles.earningsCard}>
           <View style={styles.earningsHeader}>
-            <View>
+            <View style={styles.earningsCopy}>
               <Text style={styles.earningsEyebrow}>
-                {copy.host.earnings.toUpperCase()}
+                {hasVerifiedEarnings
+                  ? 'VERIFIED EARNINGS'
+                  : copy.host.earnings.toUpperCase()}
               </Text>
-              <Text style={styles.earningsTotal}>₹{totalEarnings}</Text>
+              <Text style={styles.earningsTotal}>
+                ₹
+                {formatEarnings(
+                  hasVerifiedEarnings ? totalEarnings : recordedTotal,
+                )}
+              </Text>
               <Text style={styles.earningsAvailable}>
-                ₹{availableEarnings} available
+                {hasVerifiedEarnings
+                  ? `₹${formatEarnings(availableEarnings)} available to withdraw`
+                  : `₹${formatEarnings(recordedBalance)} recorded balance`}
               </Text>
             </View>
             <View style={styles.earningsIcon}>
@@ -369,19 +401,26 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             </View>
           </View>
 
+          {hasVerifiedEarnings && hasEarlierEarnings && (
+            <Text style={styles.withdrawalMinimum}>
+              Earlier earnings ₹{formatEarnings(recordedTotal)} · Recorded
+              balance ₹{formatEarnings(recordedBalance)}
+            </Text>
+          )}
+          {earlierWithdrawal?.id && (
+            <Text style={styles.withdrawalMinimum}>
+              Earlier withdrawal pending · ₹
+              {formatEarnings(earlierWithdrawal.amount)}
+            </Text>
+          )}
+
           <TouchableOpacity
             activeOpacity={0.85}
-            disabled={
-              requestingWithdrawal ||
-              availableEarnings < minimumWithdrawalAmount ||
-              Boolean(pendingWithdrawal?.id)
-            }
+            disabled={requestingWithdrawal || !canWithdraw}
             onPress={requestWithdrawal}
             style={[
               styles.withdrawButton,
-              (availableEarnings < minimumWithdrawalAmount ||
-                pendingWithdrawal?.id) &&
-                styles.withdrawButtonDisabled,
+              !canWithdraw && styles.withdrawButtonDisabled,
             ]}
           >
             {requestingWithdrawal ? (
@@ -389,9 +428,7 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             ) : (
               <Text style={styles.withdrawButtonText}>
                 {pendingWithdrawal?.id
-                  ? `Withdrawal pending · ₹${Number(
-                      pendingWithdrawal.amount || 0,
-                    )}`
+                  ? `Withdrawal pending · ₹${formatEarnings(pendingWithdrawal.amount)}`
                   : 'Request withdrawal'}
               </Text>
             )}
@@ -401,9 +438,14 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             availableEarnings > 0 &&
             availableEarnings < minimumWithdrawalAmount && (
               <Text style={styles.withdrawalMinimum}>
-                Minimum withdrawal is ₹{minimumWithdrawalAmount}.
+                Minimum withdrawal is ₹{formatEarnings(minimumWithdrawalAmount)}.
               </Text>
             )}
+          {!hasVerifiedEarnings && hasEarlierEarnings && (
+            <Text style={styles.withdrawalMinimum}>
+              Withdrawals use verified earnings.
+            </Text>
+          )}
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -538,6 +580,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  earningsCopy: { flex: 1, marginRight: 12 },
   earningsEyebrow: {
     color: COLORS.tealDark,
     fontSize: 11,

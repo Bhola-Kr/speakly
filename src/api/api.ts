@@ -98,19 +98,13 @@ class Api {
   // AGORA
   // ============================================
 
-  generateAgoraToken(channelName?: string) {
-    return this.post<AgoraTokenResponse>('/generateAgoraToken', { channelName });
-  }
+
 
   // ============================================
   // FIREBASE TOKEN
   // ============================================
 
-  generateFirebaseToken(phone: string) {
-    return this.post<FirebaseTokenResponse>('/generateFirebaseToken', {
-      phone,
-    });
-  }
+
 
   getRechargePacks() {
     return this.get<RechargePack[]>('/rechargePacks');
@@ -177,9 +171,41 @@ class Api {
     );
   }
 
-  settleExpertEarnings(callId: string) {
-    return this.post<{ success: boolean }>(
-      `/calls/${encodeURIComponent(callId)}/settle-expert-earnings`,
+
+
+  createVerifiedCall(callId: string, hostUid: string) {
+    return this.post<{ channelName: string; callerRtcUid: number; hostRtcUid: number; rate: number }>(
+      '/calls/verified',
+      { callId, hostUid },
+    );
+  }
+
+  getVerifiedCallToken(callId: string) {
+    return this.get<{ appId: string; channelName: string; uid: number; token: string }>(
+      `/calls/${encodeURIComponent(callId)}/rtc-token`,
+    );
+  }
+
+  chargeVerifiedCall(callId: string) {
+    return this.post<{ charged: boolean }>(`/calls/${encodeURIComponent(callId)}/charge-minute`);
+  }
+
+  closeVerifiedCall(callId: string) {
+    return this.post<void>(`/calls/${encodeURIComponent(callId)}/close`);
+  }
+
+  claimSignupOffer() {
+    return this.post<{ amount: number }>('/offers/signup/claim');
+  }
+
+  requestVerifiedWithdrawal<T>() {
+    return this.post<T>('/withdrawals/verified');
+  }
+
+  processVerifiedWithdrawal(requestId: string, decision: 'paid' | 'rejected') {
+    return this.post<void>(
+      `/admin/withdrawals/${encodeURIComponent(requestId)}/verified`,
+      { decision },
     );
   }
 
@@ -264,24 +290,13 @@ export interface VerifyOtpResponse {
 // AGORA TYPES
 // ============================================
 
-export interface AgoraTokenResponse {
-  success: boolean;
-  token: string;
-  appId: string;
-  channelName: string;
-  uid: number;
-  expiresAt: number;
-}
+
 
 // ============================================
 // FIREBASE TOKEN TYPES
 // ============================================
 
-export interface FirebaseTokenResponse {
-  success: boolean;
-  uid: string;
-  token: string;
-}
+
 
 export interface RechargePack {
   id: number;

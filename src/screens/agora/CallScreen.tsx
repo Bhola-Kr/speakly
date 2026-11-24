@@ -25,11 +25,13 @@ import {
   UserOfflineReasonType,
   LocalAudioStreamReason,
   LocalAudioStreamState,
+  RemoteAudioState,
 } from 'react-native-agora';
 
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import LinearGradient from 'react-native-linear-gradient';
 import auth from '@react-native-firebase/auth';
+import Api from '../../api/api';
 import { scopedDatabase as database } from '../../firebase/firebase';
 import InCallManager from 'react-native-incall-manager';
 
@@ -122,8 +124,8 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const channelName = String(routeChannelName || agora?.channelName || '');
   const callRatePerMinute = normalizeCallRate(routeCallRate);
 
-  const token = gender === 'male' ? agora?.male?.token : agora?.female?.token;
   const uid = gender === 'male' ? agora?.male?.uid : agora?.female?.uid;
+  const remoteUid = gender === 'male' ? agora?.female?.uid : agora?.male?.uid;
   const isCaller = gender === 'male';
   const tamilName = String(routeTamilName || '').trim();
   const englishName = String(userName || '').trim();
@@ -147,6 +149,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const countdownAlertedRef = useRef(false);
   const freeCallEndsAtRef = useRef(0);
   const connectedRef = useRef(false);
+  const remoteAudioReadyRef = useRef(false);
   const callConnectedAtRef = useRef(0);
   const callEndTrackedRef = useRef(false);
   const freeTrialTrackedRef = useRef(false);
@@ -528,18 +531,25 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     billingChargeInProgressRef.current = true;
 
     try {
-      const charged = await RoomService.chargeCallMinute(femaleUid, callId);
+      const charged = await RoomService.chargeCallMinute(callId);
       if (charged) minuteChargedRef.current = true;
       return charged;
+    } catch (error) {
+      console.warn('Unable to charge verified call:', error);
+      await finishCall(true);
+      return false;
     } finally {
       billingChargeInProgressRef.current = false;
     }
-  }, [callId, femaleUid]);
+  }, [callId, finishCall]);
 
   const startBilling = useCallback(async () => {
     if (
       gender !== 'male' ||
       callEndedRef.current ||
+      !connectedRef.current ||
+      !callConnectedAtRef.current ||
+      !remoteAudioReadyRef.current ||
       billingTimerRef.current ||
       billingStartingRef.current
     ) {
@@ -594,6 +604,20 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       return;
     }
 
+    if (!callId || !channelName.startsWith('verified_')) {
+      Alert.alert('Call Error', 'Both participants need the latest app version.');
+      await finishCall();
+      return;
+    }
+    const credentials = await Api.getVerifiedCallToken(callId);
+    if (callEndedRef.current) return;
+    if (credentials.channelName !== channelName || !credentials.token ||
+        credentials.uid !== uid || !remoteUid || uid === remoteUid) {
+      Alert.alert('Call Error', 'Unable to verify this call.');
+      await finishCall();
+      return;
+    }
+
     try {
       await startCallRuntime();
     } catch (error) {
@@ -613,7 +637,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     const rtcEngine = createAgoraRtcEngine();
 
     rtcEngine.initialize({
-      appId: 'f6bec5b940ea4b11af21f3b931f73536', // Replace with your Agora App ID
+      appId: credentials.appId,
     });
 
     rtcEngine.enableAudio();
@@ -629,8 +653,8 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         setStatus(copy.call.connecting);
       },
 
-      onUserJoined: async () => {
-        if (callEndedRef.current) {
+      onUserJoined: async (_connection, joinedUid) => {
+        if (callEndedRef.current || joinedUid !== remoteUid) {
           return;
         }
         peerRecoveryRef.current?.();
@@ -683,7 +707,17 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         await startBilling();
       },
 
-      onUserOffline: (_connection, _remoteUid, reason) => {
+      onRemoteAudioStateChanged: (_, audioUid, state) => {
+        if (audioUid !== remoteUid || state !== RemoteAudioState.RemoteAudioStateDecoding) {
+          return;
+        }
+        remoteAudioReadyRef.current = true;
+        startBilling();
+      },
+
+      onUserOffline: (_connection, offlineUid, reason) => {
+        if (offlineUid !== remoteUid) return;
+        remoteAudioReadyRef.current = false;
         if (reason === UserOfflineReasonType.UserOfflineQuit) {
           finishCallFromRemote(true, 'The host ended the call.');
         } else {
@@ -736,6 +770,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
           case ConnectionStateType.ConnectionStateDisconnected:
             if (!callEndedRef.current) {
+              remoteAudioReadyRef.current = false;
               connectedRef.current = false;
               setConnected(false);
               pauseBilling();
@@ -752,13 +787,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
     engine.current = rtcEngine;
 
-    if (!callId || !channelName || !token || uid === undefined) {
-      Alert.alert('Call Error', 'Unable to initialize the call.');
-      await finishCall();
-      return;
-    }
-
-    rtcEngine.joinChannel(token, channelName, uid, {
+    rtcEngine.joinChannel(credentials.token, channelName, credentials.uid, {
       clientRoleType: ClientRoleType.ClientRoleBroadcaster,
     });
   }, [
@@ -774,7 +803,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     pauseBilling,
     startTimer,
     startBilling,
-    token,
+    remoteUid,
     uid,
   ]);
 

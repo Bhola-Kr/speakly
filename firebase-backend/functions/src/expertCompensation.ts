@@ -30,76 +30,17 @@ const applicationNotificationPath =
 export const authenticatedUid = async (req: Request) => {
   const authorization = String(req.headers.authorization || '');
   if (!authorization.startsWith('Bearer ')) throw new Error('UNAUTHENTICATED');
-  return (await admin.auth().verifyIdToken(authorization.slice(7).trim())).uid;
+  return (await admin.auth().verifyIdToken(authorization.slice(7).trim(), true)).uid;
 };
 
 export const requireAdmin = async (uid: string) => {
-  const snapshot = await admin
-    .database()
-    .ref(`${DATA_ROOT}/users/${uid}/isAdmin`)
-    .once('value');
-  if (snapshot.val() !== true) throw new Error('FORBIDDEN');
+  const user = await admin.auth().getUser(uid);
+  if (user.customClaims?.admin !== true) throw new Error('FORBIDDEN');
 };
 
 const publicRate = (value: any, fallback: number) => {
   const configured = Number(value?.callRatePerMinute);
   return Number.isFinite(configured) && configured > 0 ? configured : fallback;
-};
-
-export const creditExpertEarningsForCall = async (
-  callId: string,
-  history: any,
-) => {
-  const callerRate = Number(history.callRatePerMinute);
-  const chargedAmount = Number(history.amount);
-  const expertUid = String(history.femaleInfo?.uid || '');
-  if (
-    !callId ||
-    !expertUid ||
-    history.status !== 'Completed' ||
-    !Number.isFinite(callerRate) ||
-    callerRate <= 0 ||
-    !Number.isFinite(chargedAmount) ||
-    chargedAmount <= 0
-  ) {
-    return;
-  }
-
-  const expertRateSnapshot = await admin
-    .database()
-    .ref(`${DATA_ROOT}/expertCompensation/${expertUid}`)
-    .once('value');
-  const expertRate = publicRate(
-    expertRateSnapshot.val(),
-    DEFAULT_EXPERT_CALL_RATE_PER_MINUTE,
-  );
-  const paidMinutes = Math.floor(chargedAmount / callerRate);
-  if (paidMinutes <= 0) return;
-  const expertAmount = paidMinutes * expertRate;
-  await admin
-    .database()
-    .ref(`${DATA_ROOT}/users/${expertUid}/expertEarnings`)
-    .transaction((value: any) => {
-      const earnings = value && typeof value === 'object' ? value : {};
-      const creditedCalls = earnings.creditedCalls || {};
-      if (creditedCalls[callId]) return;
-      return {
-        ...earnings,
-        total: Number(earnings.total || 0) + expertAmount,
-        available: Number(earnings.available || 0) + expertAmount,
-        withdrawn: Number(earnings.withdrawn || 0),
-        creditedCalls: {
-          ...creditedCalls,
-          [callId]: {
-            amount: expertAmount,
-            minutes: paidMinutes,
-            ratePerMinute: expertRate,
-            creditedAt: Date.now(),
-          },
-        },
-        updatedAt: Date.now(),
-      };
-    });
 };
 
 export const getMyExpertCompensation = async (req: Request, res: Response) => {
@@ -403,40 +344,8 @@ export const notifyAdminsOfExpertApplication = async (
   }
 };
 
-export const settleExpertEarnings = async (req: Request, res: Response) => {
-  try {
-    const uid = await authenticatedUid(req);
-    const callId = String(req.params.callId || '');
-    const callerHistorySnapshot = await admin
-      .database()
-      .ref(`${DATA_ROOT}/callHistory/${uid}/${callId}`)
-      .once('value');
-    const history = callerHistorySnapshot.val();
-    if (!history || history.status !== 'Completed') {
-      return res
-        .status(404)
-        .json({ success: false, message: 'Completed call not found' });
-    }
-    const callerUid = String(history.maleInfo?.uid || '');
-    const expertUid = String(history.femaleInfo?.uid || '');
-    if (uid !== callerUid && uid !== expertUid) {
-      return res
-        .status(403)
-        .json({ success: false, message: 'Call access denied' });
-    }
-    const callerRate = Number(history.callRatePerMinute);
-    const chargedAmount = Number(history.amount);
-    if (!expertUid || !Number.isFinite(callerRate) || callerRate <= 0 || !Number.isFinite(chargedAmount) || chargedAmount <= 0) {
-      return res
-        .status(400)
-        .json({ success: false, message: 'Invalid call billing data' });
-    }
-    await creditExpertEarningsForCall(callId, history);
-    return res.json({ success: true });
-  } catch (error: any) {
-    logger.error('Settle expert earnings failed', error);
-    return res
-      .status(error?.message === 'UNAUTHENTICATED' ? 401 : 500)
-      .json({ success: false, message: 'Unable to settle expert earnings' });
-  }
-};
+export const settleExpertEarnings = async (_req: Request, res: Response) =>
+  res.status(410).json({
+    success: false,
+    message: 'Call earnings are settled from verified RTC records.',
+  });

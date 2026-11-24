@@ -9,15 +9,15 @@ import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { RECHARGE_PACKS } from './constants';
-
-// PayU live credentials. Keep the salt in backend code only; never return it
-// to the mobile client or include it in the React Native bundle.
-export const PAYU_MERCHANT_KEY = 'Rsdmix';
-export const PAYU_MERCHANT_SALT = 'MLzzjEiz2FCsqQqj0SUqXJ2gVn7u0RLp';
-const PAYU_ENVIRONMENT = 'production'
-const RAZORPAY_KEY_ID = 'rzp_live_TvMDKDtzbCyqkh'
-const RAZORPAY_KEY_SECRET = 'uRC4PD65JKygZ6gFdPQucd3h'
-const RAZORPAY_WEBHOOK_SECRET = 'dc48bc67e925117c28d68cd5a799e3f4180f4410e5caa69a9007dd8a1298c06a'
+import {
+  getRuntimeProjectId,
+  PAYU_ENVIRONMENT,
+  PAYU_MERCHANT_KEY,
+  PAYU_MERCHANT_SALT,
+  RAZORPAY_KEY_ID,
+  RAZORPAY_KEY_SECRET,
+  RAZORPAY_WEBHOOK_SECRET,
+} from './secrets';
 
 const DATA_ROOT = 'speakly';
 const PAYMENT_ROOT = `${DATA_ROOT}/payments`;
@@ -537,7 +537,7 @@ export const initiatePayment = async (req: Request, res: Response) => {
       amount: pack.amount,
     });
     const callbackBase = `https://us-central1-${
-      process.env.GCLOUD_PROJECT || 'recent-chat-7fd34'
+      getRuntimeProjectId()
     }.cloudfunctions.net/api/payu/callback`;
     return res.status(201).json({
       success: true,

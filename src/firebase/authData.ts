@@ -4,8 +4,6 @@ import {
   GoogleSignin,
   isSuccessResponse,
 } from '@react-native-google-signin/google-signin';
-import { fetchFirebaseToken } from '../api/calls';
-import { Alert } from 'react-native';
 import {
   GOOGLE_DEFAULT_PAYMENT_PHONE,
   isLegacyGooglePaymentPhone,
@@ -70,61 +68,22 @@ class AuthData {
       provider => provider.providerId === 'google.com',
     );
     if (isGoogleAccount && !result.user.phoneNumber) {
-      await databaseRef(`users/${result.user.uid}`)
-        .transaction(current => {
-          if (!current) return;
-          return {
-            ...current,
-            phone: googlePaymentPhone(current.phone),
-            email: current.email || result.user.email || '',
-            profile: {
-              ...(current.profile || {}),
-              phone: googlePaymentPhone(current.profile?.phone),
-              email: current.profile?.email || result.user.email || '',
-            },
-            verification: {
-              ...(current.verification || {}),
-              phoneVerified: current.verification?.phoneVerified === true,
-            },
-          };
-        })
-        .catch(error =>
-          console.warn('Unable to save Google account payment contact:', error),
-        );
+      try {
+        const userRef = databaseRef(`users/${result.user.uid}`);
+        const existing = (await userRef.once('value')).val();
+        if (existing) {
+          await userRef.update({
+            phone: googlePaymentPhone(existing.phone),
+            email: existing.email || result.user.email || '',
+            'profile/phone': googlePaymentPhone(existing.profile?.phone),
+            'profile/email': existing.profile?.email || result.user.email || '',
+          });
+        }
+      } catch (error) {
+        console.warn('Unable to save Google account payment contact:', error);
+      }
     }
     return result.user;
-  };
-
-  firebaseLogin = async (phone: string) => {
-    try {
-      const token = await fetchFirebaseToken(phone);
-
-      if (!token) {
-        throw new Error('Unable to generate Firebase token.');
-      }
-
-      const user = await this.loginWithCustomToken(token);
-
-      if (!user?.uid) {
-        throw new Error('Authentication failed.');
-      }
-
-      await AsyncStorage.setItem('uid', user.uid);
-
-      return user;
-    } catch (error: any) {
-      console.error('verifyOTPAndLogin:', error);
-
-      let message = 'Something went wrong. Please try again.';
-
-      if (typeof error?.message === 'string' && error.message.trim()) {
-        message = error.message;
-      }
-
-      Alert.alert('Verification Failed', message);
-
-      throw new Error(message);
-    }
   };
 
   loginWithCustomToken = async (token: string) => {
@@ -158,7 +117,7 @@ class AuthData {
     const email = user.email || '';
     const now = Date.now();
 
-    await databaseRef(`users/${uid}`).transaction(currentUser => {
+    const account = (currentUser: any) => {
       const isNewAccount = !currentUser;
       const existing = currentUser || {};
       const profile = existing.profile || {};
@@ -211,7 +170,28 @@ class AuthData {
           ...(existing.settings || {}),
         },
       };
+    };
+
+    const userRef = databaseRef(`users/${uid}`);
+    const existing = (await userRef.once('value')).val();
+    if (!existing) {
+      const result = await userRef.transaction(current =>
+        current === null ? account(null) : undefined,
+      );
+      if (result.committed) return;
+    }
+    const currentUser = existing || (await userRef.once('value')).val();
+    if (!currentUser) throw new Error('Unable to save user account.');
+    const updated = account(currentUser);
+    await userRef.update({
+      phone: updated.phone,
+      email: updated.email,
+      lastSeen: updated.lastSeen,
     });
+    await userRef.child('profile').transaction(profile => account({
+      ...currentUser,
+      profile: profile ?? currentUser.profile,
+    }).profile);
   };
 
   //-----------------------------

@@ -1,9 +1,15 @@
 import { onRequest } from 'firebase-functions/v1/https';
 import { logger } from 'firebase-functions';
 import express, { Request, Response } from 'express';
-import { RtcRole, RtcTokenBuilder } from 'agora-token';
 import * as admin from 'firebase-admin';
 import { RECHARGE_PACKS } from './constants';
+import {
+  FIREBASE_DATABASE_URL,
+  FIREBASE_PROJECT_ID,
+  getFirebaseServiceAccount,
+  MSG91_AUTH_KEY,
+  MSG91_WIDGET_ID,
+} from './secrets';
 import {
   generatePaymentHash,
   confirmPayment,
@@ -31,26 +37,27 @@ import {
 import { notifyAdminsOnUserOnboarded } from './onboardingNotifications';
 import { cleanupStaleCalls, isDatabaseKey } from './staleCalls';
 import { endCallForAdmin } from './adminCalls';
+import { generateLegacyAgoraTokens } from './legacyAgora';
 import { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';
+import {
+  chargeVerifiedCall, closeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
+  settleVerifiedCalls, verifyAgoraCallback,
+} from './verifiedCalls';
+import { claimSignupOffer, reserveVerifiedWithdrawal, processVerifiedWithdrawal } from './verifiedWallet';
 
 const app = express();
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
-const serviceAccount = require('../adminsdk.json');
-const FIREBASE_PROJECT_ID = 'recent-chat-7fd34';
 const FIREBASE_DATA_ROOT = 'speakly';
 const HOST_FOLLOW_UP_MAX_LENGTH = 240;
 
 admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+  credential: admin.credential.cert(getFirebaseServiceAccount()),
   projectId: FIREBASE_PROJECT_ID,
-  databaseURL: 'https://recent-chat-7fd34-default-rtdb.firebaseio.com',
+  databaseURL: FIREBASE_DATABASE_URL,
 });
-
-const MSG91_WIDGET_ID = '3668716f3732343639373333';
-const MSG91_AUTH_KEY = '556220AsRGad8ZeTT6a848e8fP1';
 
 function normalizePhone(phone: string): string {
   const mobile = phone.replace(/\D/g, '');
@@ -390,6 +397,14 @@ app.get('/expert-compensation/me', getMyExpertCompensation);
 app.get('/admin/users/:uid/expert-compensation', getExpertCompensationForAdmin);
 app.put('/admin/users/:uid/expert-compensation', updateExpertCompensation);
 app.post('/calls/:callId/settle-expert-earnings', settleExpertEarnings);
+app.post('/calls/verified', createVerifiedCall);
+app.get('/calls/:callId/rtc-token', getVerifiedCallToken);
+app.post('/calls/:callId/charge-minute', chargeVerifiedCall);
+app.post('/calls/:callId/close', closeVerifiedCall);
+app.post('/agora/rtc-events', verifyAgoraCallback);
+app.post('/offers/signup/claim', claimSignupOffer);
+app.post('/withdrawals/verified', reserveVerifiedWithdrawal);
+app.post('/admin/withdrawals/:requestId/verified', processVerifiedWithdrawal);
 app.post('/admin/rooms/:roomId/calls/:callId/end', endCallForAdmin);
 app.post(
   '/admin/users/:uid/expert-approval-notification',
@@ -565,7 +580,6 @@ app.post('/verifyOtp', async (req: Request, res: Response) => {
 
     logger.info('MSG91 Verify OTP Response', {
       status: verifyOtpResponse.status,
-      data: verifyOtpData,
     });
 
     if (!verifyOtpResponse.ok || verifyOtpData?.type === 'error') {
@@ -578,9 +592,7 @@ app.post('/verifyOtp', async (req: Request, res: Response) => {
     const accessToken = verifyOtpData?.message || verifyOtpData?.data?.message;
 
     if (!accessToken) {
-      logger.error('MSG91 did not return access token', {
-        verifyOtpData,
-      });
+      logger.error('MSG91 did not return access token');
 
       return res.status(500).json({
         success: false,
@@ -614,20 +626,22 @@ app.post('/verifyOtp', async (req: Request, res: Response) => {
 
     logger.info('MSG91 Verify Access Token Response', {
       status: verifyAccessTokenResponse.status,
-      data: verifyAccessTokenData,
     });
 
+    const identity = verifyAccessTokenData?.type === 'success'
+      ? verifyAccessTokenData.message
+      : verifyAccessTokenData?.data?.type === 'success'
+      ? verifyAccessTokenData.data.message
+      : null;
     if (
       !verifyAccessTokenResponse.ok ||
-      verifyAccessTokenData?.type === 'error' ||
-      verifyAccessTokenData?.data?.type === 'error'
+      typeof identity !== 'string' ||
+      !/^\+?\d{10,12}$/.test(identity.trim()) ||
+      normalizePhone(identity) !== mobile
     ) {
       return res.status(401).json({
         success: false,
-        message:
-          verifyAccessTokenData?.message ||
-          verifyAccessTokenData?.data?.message ||
-          'Invalid MSG91 access token',
+        message: 'The code was not verified for this phone number.',
       });
     }
 
@@ -776,121 +790,11 @@ app.post('/resendOtp', async (req: Request, res: Response) => {
 // ============================================
 // AGORA TOKEN
 // ============================================
-app.post('/generateAgoraToken', (req: Request, res: Response) => {
-  try {
-    const appId = 'f6bec5b940ea4b11af21f3b931f73536';
-    const appCertificate = 'a9aa916ebcc840ad920582398c5a9f64';
+app.post('/generateAgoraToken', generateLegacyAgoraTokens);
 
-    const requestedChannel = String(req.body?.channelName || '').trim();
-    const channelName = /^[a-zA-Z0-9_-]{1,64}$/.test(requestedChannel)
-      ? requestedChannel
-      : 'voice_tamil';
-
-    const maleUid = Math.floor(Math.random() * 100000) + 1;
-    let femaleUid = Math.floor(Math.random() * 100000) + 1;
-    // Agora requires each participant in a channel to have a distinct UID.
-    // A collision is rare, but would make the two clients appear as one user.
-    while (femaleUid === maleUid) {
-      femaleUid = Math.floor(Math.random() * 100000) + 1;
-    }
-
-    const expireSeconds = 60 * 60 * 24;
-
-    const currentTimestamp = Math.floor(Date.now() / 1000);
-
-    const privilegeExpire = currentTimestamp + expireSeconds;
-
-    const maleToken = RtcTokenBuilder.buildTokenWithUid(
-      appId,
-      appCertificate,
-      channelName,
-      maleUid,
-      RtcRole.PUBLISHER,
-      privilegeExpire,
-      privilegeExpire,
-    );
-
-    const femaleToken = RtcTokenBuilder.buildTokenWithUid(
-      appId,
-      appCertificate,
-      channelName,
-      femaleUid,
-      RtcRole.PUBLISHER,
-      privilegeExpire,
-      privilegeExpire,
-    );
-
-    return res.status(200).json({
-      success: true,
-      appId,
-      channelName,
-      expiresAt: privilegeExpire,
-
-      male: {
-        uid: maleUid,
-        token: maleToken,
-      },
-
-      female: {
-        uid: femaleUid,
-        token: femaleToken,
-      },
-    });
-  } catch (error) {
-    logger.error(error);
-
-    return res.status(500).json({
-      success: false,
-      message: 'Unable to generate Agora tokens',
-    });
-  }
-});
-
-// ============================================
-// FIREBASE CUSTOM TOKEN
-// ============================================
-app.post('/generateFirebaseToken', async (req: Request, res: Response) => {
-  try {
-    const { phone } = req.body;
-
-    if (!phone) {
-      return res.status(400).json({
-        success: false,
-        message: 'phone is required',
-      });
-    }
-
-    const uid = normalizePhone(phone);
-
-    try {
-      await admin.auth().getUser(uid);
-    } catch (error: any) {
-      if (error.code === 'auth/user-not-found') {
-        await admin.auth().createUser({
-          uid,
-          phoneNumber: `+${uid}`,
-        });
-      } else {
-        throw error;
-      }
-    }
-
-    const token = await admin.auth().createCustomToken(uid);
-
-    return res.status(200).json({
-      success: true,
-      uid,
-      token,
-    });
-  } catch (error) {
-    logger.error(error);
-
-    return res.status(500).json({
-      success: false,
-      message: 'Unable to generate Firebase token',
-    });
-  }
-});
+app.post('/generateFirebaseToken', (_req: Request, res: Response) =>
+  res.status(410).json({ success: false, message: 'Verify a one-time password to sign in.' }),
+);
 
 // ============================================
 // HEALTH CHECK
@@ -910,6 +814,7 @@ export {
   notifyAdminsOnExpertApplicationCreated,
   notifyAdminsOnUserOnboarded,
   cleanupStaleCalls,
+  settleVerifiedCalls,
   notifyAllUsersWhenExpertOnline,
 };
 export const api = onRequest(

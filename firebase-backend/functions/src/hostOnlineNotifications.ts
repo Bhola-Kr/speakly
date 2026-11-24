@@ -34,7 +34,7 @@ export const notifyAllUsersWhenExpertOnline = onValueWritten(
     const host = hostSnapshot.val();
     if (
       host?.profile?.status !== 'online' ||
-      (host.isExpert !== true && host.profile.role !== 'expert')
+      host.isExpert !== true
     ) {
       return;
     }
