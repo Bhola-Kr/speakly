@@ -347,5 +347,5 @@ export const notifyAdminsOfExpertApplication = async (
 export const settleExpertEarnings = async (_req: Request, res: Response) =>
   res.status(410).json({
     success: false,
-    message: 'Call earnings are settled from verified RTC records.',
+    message: 'Call earnings are credited automatically when the call ends.',
   });

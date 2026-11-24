@@ -1,6 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
 import {
-  createHash,
   createHmac,
   randomInt,
   timingSafeEqual,
@@ -8,20 +7,13 @@ import {
 import { RtcRole, RtcTokenBuilder } from 'agora-token';
 import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
-import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { authenticatedUid } from './expertCompensation.js';
-import { getVerifiedAgoraConfig, verifiedCallsEnabled } from './secrets.js';
-import {
-  BILLING_MINUTE_MS,
-  MAX_CALL_MS,
-  summarizeVerifiedCall,
-  type Debit,
-  type RtcEvent,
-} from './verifiedCallMath.js';
-
+import { getAgoraRtcWebhookSecret, getVerifiedAgoraConfig, verifiedCallsEnabled } from './secrets.js';
 const ROOT = 'speakly';
+const BILLING_MINUTE_MS = 60_000;
+const MAX_CALL_MS = 60 * BILLING_MINUTE_MS;
 const SESSIONS = ROOT + '/verifiedRtcCalls';
-const CALLBACK_GRACE_MS = 90_000;
+const LATE_EVENT_GRACE_MS = 90_000;
 export const VERIFIED_CHANNEL_PREFIX = 'verified_';
 const MAX_RATE_PAISE = 1_000_000;
 const MINUTE_RETRY_GRACE_MS = 1500;
@@ -41,12 +33,11 @@ type Session = {
   hostRatePaise: number;
   createdAt: number;
   expiresAt: number;
-  readyAt?: number;
   closedAt?: number;
   sealedAt?: number;
   finishedAt?: number;
-  events?: Record<string, RtcEvent>;
 };
+type Debit = { at: number; totalPaise: number };
 type DebitLedger = {
   entries?: Record<string, Debit>;
   closed?: boolean;
@@ -165,7 +156,6 @@ export const createVerifiedCall = authenticatedCallRoute(
       hostRatePaise: ratePaise(hostRate?.callRatePerMinute, 100),
       createdAt,
       expiresAt: createdAt + MAX_CALL_MS,
-      readyAt: createdAt + MAX_CALL_MS + CALLBACK_GRACE_MS,
     };
     const result = await sessionRef(callId).transaction(current =>
       current === null ? session : undefined,
@@ -279,7 +269,7 @@ export const chargeVerifiedCall = authenticatedCallRoute(
       return res.json({ charged: false });
     }
 
-    // The balance debit and the proof used for payout commit together.
+    // Record the minute in the same transaction that charges the wallet.
     const wallet = db().ref(ROOT + '/users/' + uid + '/wallet');
     const result = await wallet.transaction(current => {
       if (current === null) return null;
@@ -379,13 +369,12 @@ export async function markVerifiedCallEnded(
     if (session === null) return null;
     if (
       session.closedAt ||
-      session.sealedAt ||
       !uidIsValid(session.caller?.uid) ||
       !uidIsValid(session.host?.uid) ||
       (session.caller.uid !== participantUid && session.host.uid !== participantUid)
     )
       return undefined;
-    return { ...session, closedAt: now, readyAt: now + CALLBACK_GRACE_MS };
+    return { ...session, closedAt: now };
   });
   const session = result.snapshot.val() as Session | null;
   if (
@@ -394,114 +383,108 @@ export async function markVerifiedCallEnded(
     uidIsValid(session.host?.uid) &&
     (session.caller.uid === participantUid || session.host.uid === participantUid)
   ) {
+    await creditClosedCall(callId, session);
     return session;
   }
   return null;
 }
 
-export async function verifyAgoraCallback(req: Request, res: Response) {
-  const config = getVerifiedAgoraConfig();
+export async function verifyAgoraCallback(
+  req: Request,
+  res: Response,
+  endRoom: (callId: string, hostUid: string, callerUid: string) => Promise<void>,
+) {
+  if (req.method !== 'POST') {
+    return res.set('Allow', 'POST').sendStatus(405);
+  }
+  const secret = getAgoraRtcWebhookSecret();
   const raw = (req as Request & { rawBody?: Buffer }).rawBody;
   const signature = req.get('Agora-Signature-V2') || '';
-  if (!config) return res.sendStatus(503);
+  if (!secret) return res.sendStatus(503);
   if (!raw || !/^[0-9a-f]{64}$/i.test(signature)) return res.sendStatus(401);
-  const expected = createHmac('sha256', config.webhookSecret)
+  const expected = createHmac('sha256', secret)
     .update(raw)
     .digest();
   if (!timingSafeEqual(expected, Buffer.from(signature, 'hex')))
     return res.sendStatus(401);
 
+  let body;
   try {
-    const body = JSON.parse(raw.toString('utf8'));
+    body = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return res.status(400).json({ success: false });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ success: false });
+  }
+
+  try {
     const payload = body.payload;
     const channel = payload?.channelName;
-    if (
-      body.productId !== 1 ||
-      typeof channel !== 'string' ||
-      !channel.startsWith(VERIFIED_CHANNEL_PREFIX)
-    )
-      return res.sendStatus(200);
+    const type = body.eventType;
+    const eventType = Number.isInteger(type) ? type : null;
+    const acknowledge = (outcome: string, callId?: string) => {
+      logger.info('Agora RTC callback', { outcome, eventType, callId });
+      return res.status(200).json({ success: true });
+    };
+    if (body.productId !== 1) return acknowledge('non_rtc_product');
+    if (channel === 'test_webhook') return acknowledge('health_check');
+    if (typeof channel !== 'string') return acknowledge('unrecognized_channel');
+    if (channel.startsWith('call_')) return acknowledge('legacy_channel');
+    if (!channel.startsWith(VERIFIED_CHANNEL_PREFIX)) {
+      return acknowledge('unrecognized_channel');
+    }
     const id = channel.slice(VERIFIED_CHANNEL_PREFIX.length);
     const at = Number(payload.ts) * 1000;
     const now = Date.now();
-    const type = body.eventType;
     if (
       !callIdIsValid(id) ||
       !Number.isSafeInteger(at) ||
+      at <= 0 ||
       at > now + 5000 ||
-      ![102, 103, 104, 107, 108].includes(type)
+      ![102, 103, 104, 105, 106, 107, 108].includes(type)
     )
-      return res.sendStatus(200);
+      return acknowledge('invalid_or_unsupported_event');
+    if (!verifiedCallsEnabled()) {
+      return acknowledge('verified_calls_disabled', id);
+    }
+    if ([103, 105, 107].includes(type)) return acknowledge('participant_joined', id);
+
     const uid = Number(payload.uid);
-    const seq = Number(payload.clientSeq);
-    const kind = type === 103 || type === 107 ? 'join' : 'leave';
-    const duration = Number(payload.duration);
-    const reason = Number(payload.reason);
-    const dedupe = createHash('sha256')
-      .update(String(uid) + ':' + String(seq))
-      .digest('hex');
-    await sessionRef(id).transaction((session: Session | null) => {
+    const canClose = (session: Session) =>
+      at >= session.createdAt - 1000 &&
+      at <= session.expiresAt + LATE_EVENT_GRACE_MS &&
+      (type === 102 || uid === session.callerRtcUid || uid === session.hostRtcUid) &&
+      uidIsValid(session.host?.uid) &&
+      uidIsValid(session.caller?.uid);
+    const result = await sessionRef(id).transaction((session: Session | null) => {
       if (session === null) return null;
-      if (
-        session.sealedAt ||
-        at < session.createdAt - 1000 ||
-        at > session.expiresAt + CALLBACK_GRACE_MS
-      ) {
-        return undefined;
-      }
-      if (type === 102) {
-        return {
-          ...session,
-          closedAt: Math.min(session.closedAt || at, at),
-          readyAt: Math.min(
-            session.readyAt || Infinity,
-            now + CALLBACK_GRACE_MS,
-          ),
-        };
-      }
-      if (
-        (uid !== session.callerRtcUid && uid !== session.hostRtcUid) ||
-        !Number.isSafeInteger(seq) ||
-        seq < 0 ||
-        (kind === 'leave' &&
-          (!Number.isSafeInteger(duration) ||
-            duration < 0 ||
-            duration * 1000 > MAX_CALL_MS + CALLBACK_GRACE_MS ||
-            !Number.isInteger(reason)))
-      )
-        return undefined;
-      const events = session.events || {};
-      if (events[dedupe] || Object.keys(events).length >= 500) return undefined;
-      const event: RtcEvent =
-        kind === 'join'
-          ? { at, uid, seq, kind }
-          : { at, uid, seq, kind, duration, reason };
-      return { ...session, events: { ...events, [dedupe]: event } };
+      if (!canClose(session) || session.closedAt) return undefined;
+      return { ...session, closedAt: Math.min(at, now) };
     });
-    return res.sendStatus(200);
+    const session = result.snapshot.val() as Session | null;
+    if (!session) return acknowledge('session_missing', id);
+    if (!canClose(session)) return acknowledge('event_skipped', id);
+
+    await creditClosedCall(id, session);
+    await endRoom(id, session.host.uid, session.caller.uid);
+    return acknowledge(type === 102 ? 'channel_closed' : 'participant_left', id);
   } catch (error) {
     logger.error('Unable to process signed Agora call event', error);
     return res.sendStatus(500);
   }
 }
 
-async function settleCall(id: string) {
+async function creditClosedCall(id: string, session: Session) {
+  if (session.finishedAt || !session.closedAt) return;
   const ref = sessionRef(id);
   const now = Date.now();
-  const seal = await ref.transaction((current: Session | null) => {
-    if (current === null) return null;
-    if (current.finishedAt || !current.readyAt || current.readyAt > now)
-      return undefined;
-    return { ...current, sealedAt: current.sealedAt || now };
-  });
-  if (!seal.committed) return;
-  const session = seal.snapshot.val() as Session | null;
-  if (!session) return;
 
   const walletRef = db().ref(ROOT + '/users/' + session.caller.uid + '/wallet');
   const captured = await walletRef.transaction(current => {
     if (current === null) return null;
     const ledger: DebitLedger = current.verifiedCallDebits?.[id] || {};
+    if (ledger.closed) return undefined;
     return {
       ...current,
       verifiedCallDebits: {
@@ -510,46 +493,24 @@ async function settleCall(id: string) {
       },
     };
   });
-  const entries = Object.values<Debit>(
-    captured.snapshot.val()?.verifiedCallDebits?.[id]?.entries || {},
-  );
-  const summary = summarizeVerifiedCall(
-    Object.values(session.events || {}),
-    session.callerRtcUid,
-    session.hostRtcUid,
-    entries,
-    session.hostRatePaise,
-    Math.min(session.closedAt || session.expiresAt, session.expiresAt),
-  );
-  if (summary.refundPaise > 0) {
-    await walletRef.transaction(current => {
-      if (current === null) return null;
-      const ledger: DebitLedger | undefined = current.verifiedCallDebits?.[id];
-      if (!ledger?.closed || ledger.refunded) return undefined;
-      return {
-        ...current,
-        balance: (moneyPaise(current.balance) + summary.refundPaise) / 100,
-        paidBalance:
-          (moneyPaise(current.paidBalance) + summary.refundCashPaise) / 100,
-        verifiedCallDebits: {
-          ...current.verifiedCallDebits,
-          [id]: { ...ledger, refunded: true },
-        },
-      };
-    });
-  }
-  if (summary.connectedMs > 0) {
+  const ledger = captured.snapshot.val()?.verifiedCallDebits?.[id] as DebitLedger | undefined;
+  const entries = ledger?.refunded ? [] : Object.values(ledger?.entries || {});
+  const billedPaise = entries.reduce((total, entry) => total + entry.totalPaise, 0);
+  const earningsPaise = Math.min(billedPaise, entries.length * session.hostRatePaise);
+  if (billedPaise > 0) {
+    const startedAt = Math.min(...entries.map(entry => entry.at));
+    const endedAt = Math.max(startedAt, session.closedAt);
+    const durationMs = endedAt - startedAt;
     const history = {
       callId: id,
-      startedAt: summary.startedAt,
-      endedAt: summary.endedAt,
-      duration: summary.connectedMs,
-      amount: summary.billedPaise / 100,
+      startedAt,
+      endedAt,
+      duration: durationMs,
+      amount: billedPaise / 100,
       callRatePerMinute: session.callerRatePaise / 100,
       status: 'Completed',
       maleInfo: session.caller,
       femaleInfo: session.host,
-      verifiedRtc: true,
     };
     const updates: Record<string, unknown> = {};
     for (const uid of [session.caller.uid, session.host.uid]) {
@@ -558,12 +519,11 @@ async function settleCall(id: string) {
       }
     }
     await db().ref().update(updates);
-    if (summary.earningsPaise > 0) {
-      await db()
+    if (earningsPaise > 0) {
+      const credit = await db()
         .ref(ROOT + '/users/' + session.host.uid)
         .transaction(user => {
           if (user === null) return null;
-          if (user.isExpert !== true) return undefined;
           const value = user.expertEarnings || {};
           if (value.verifiedCreditedCalls?.[id]) return undefined;
           return {
@@ -571,15 +531,15 @@ async function settleCall(id: string) {
             expertEarnings: {
               ...value,
               verifiedTotal:
-                (moneyPaise(value.verifiedTotal) + summary.earningsPaise) / 100,
+                (moneyPaise(value.verifiedTotal) + earningsPaise) / 100,
               verifiedAvailable:
-                (moneyPaise(value.verifiedAvailable) + summary.earningsPaise) /
+                (moneyPaise(value.verifiedAvailable) + earningsPaise) /
                 100,
               verifiedCreditedCalls: {
                 ...value.verifiedCreditedCalls,
                 [id]: {
-                  amount: summary.earningsPaise / 100,
-                  durationMs: summary.connectedMs,
+                  amount: earningsPaise / 100,
+                  durationMs,
                   creditedAt: now,
                 },
               },
@@ -587,26 +547,15 @@ async function settleCall(id: string) {
             },
           };
         });
+      if (!credit.snapshot.val()?.expertEarnings?.verifiedCreditedCalls?.[id]) {
+        throw new Error('Unable to save host credit');
+      }
     }
   }
   await ref.update({ readyAt: null, finishedAt: now, events: null });
+  logger.info('Call earnings credited from recorded charges', {
+    callId: id,
+    debitCount: entries.length,
+    earningsPaise,
+  });
 }
-
-export const settleVerifiedCalls = onSchedule('every 1 minutes', async () => {
-  if (!verifiedCallsEnabled()) return;
-  const due = await db()
-    .ref(SESSIONS)
-    .orderByChild('readyAt')
-    .startAt(1)
-    .endAt(Date.now())
-    .limitToFirst(100)
-    .once('value');
-  const ids = Object.keys(due.val() || {});
-  for (const id of ids) {
-    try {
-      await settleCall(id);
-    } catch (error) {
-      logger.error('Unable to settle verified call, will retry', { id, error });
-    }
-  }
-});

@@ -1,14 +1,37 @@
-# Verified call settlement
+# Call earnings
 
-Verified earnings are based on the server-timestamped overlap of both registered Agora participants and a caller debit recorded by the server. Settlement excludes reconnect gaps and conservatively trims timeout intervals. Join and leave events must match. Missing evidence produces zero earnings and releases unused caller debits. Caller pricing is still per minute. Host payouts are prorated and rounded down to the nearest paise, and promotional credit does not fund withdrawable earnings. RTC presence does not prove that a human was speaking.
+When a call ends, the backend credits the host once for each minute charged to the caller. The host receives their configured minute rate, capped at the total charge. All wallet funds count, including promotional credit. Calls with no charge create no host earnings.
 
-## Production cutover
+The call close API applies earnings immediately. Signed Agora leave and channel destroy callbacks can also close the call. Earnings use the wallet debit records and do not require RTC attendance records or a settlement job.
 
-The legacy Agora, MSG91, PayU, and Razorpay integrations retain their original in-code credential configuration. The payment implementation is unchanged, so legacy recharges do not populate the verified `paidBalance` ledger. The legacy token route serves authenticated users on the legacy Agora project and rejects verified channels.
+## Firebase deployment
 
-1. Keep `VERIFIED_CALLS_ENABLED` off until the rollout is ready. Provision the updated mobile app and test the database rules, phone sign-in, paid call, and withdrawal in an isolated Firebase project. Old apps need to upgrade for verified calls.
-2. Create a separate token-authenticated Agora RTC project for verified calls. Configure Notify to send communication join/leave and channel destroy events (107, 108, and 102) to the Firebase API at `/agora/rtc-events`, with signed callbacks and the default raw JSON payload. Use `VERIFIED_AGORA_APP_ID` for the new project. At cutover, bind `VERIFIED_AGORA_APP_CERTIFICATE` and `AGORA_RTC_WEBHOOK_SECRET` to the verified backend through Secret Manager. Never reuse the previous project or its certificate.
-3. Assign the Firebase Auth custom claim `admin: true` only to confirmed administrators. Revoke existing Firebase sessions before re-enabling wallet and admin operations. The former unauthenticated token endpoint could issue login tokens without OTP verification. Audit privileged accounts, host approvals, and credentials previously stored in source control. Schedule the credential rotation with the operator separately from the legacy release.
-4. Close the public database writes before enabling verified settlement. Audit the newly protected paths and confirm no existing data was pre-seeded in `verifiedRtcCalls`, wallet `paidBalance` or `verifiedCallDebits`, or the new verified earnings and withdrawal fields. The default `firebase.json` deploys functions only. Use `firebase deploy --only database --config firebase.verified-rules.json` explicitly at the approved cutover, alongside the API and `settleVerifiedCalls` functions and the upgraded app. Do not expose the API with verified payouts enabled against open database rules.
-5. Existing history, earnings, and pending withdrawals are retained for audit and cannot establish a verified payout. Audit existing recharge receipts, paid balances, and outstanding withdrawals separately before migrating any value. Before enabling verified payouts, add a protected funding integration so the gateway's authenticated confirmation of a live INR payment, excluding promotional credit, is the only source of verified purchased balance.
-6. Enable `VERIFIED_CALLS_ENABLED=true` for the API and the settlement scheduler after the checks above. Confirm a short test call, a cancelled call, a disconnect, and an authenticated withdrawal using test accounts before opening payouts. The scheduler waits for delayed Agora callbacks, so verified history and earnings can take a few minutes to appear.
+`apiV2` and `agoraRtcEvents` run in the `speakly-next` codebase in `recent-chat-7fd34`. Older builds still call the original `api` function in the default codebase. Run the following from `firebase-backend/functions` to update the two HTTP functions for the next release.
+
+```sh
+npm run deploy:verified-calls -- --project recent-chat-7fd34
+```
+
+The updated mobile app uses `apiV2`. While verified calls are disabled, it requests legacy Agora tokens and joins a `call_<callId>` channel. The RTC receiver skips those channels. The new API uses the Firebase runtime service account and expects clients to sign in through OTP verification.
+
+## Agora RTC webhook
+
+Verified calls use the Live Broadcasting profile with both participants publishing audio as broadcasters. In the Agora Console, subscribe to broadcaster leave (`104`) and channel destroy (`102`). The receiver also accepts audience leave (`106`) and communication leave (`108`). Both test devices need a build that uses the same channel profile.
+
+```text
+https://us-central1-recent-chat-7fd34.cloudfunctions.net/agoraRtcEvents
+```
+
+The current signing secret is set as `AGORA_RTC_WEBHOOK_SECRET` in `functions/src/secrets.ts`. Run the Agora Console health check against the deployed receiver. The receiver validates `Agora-Signature-V2` against the raw JSON and returns a JSON acknowledgement. With server-billed calls disabled, it acknowledges signed callbacks.
+
+After updating the signing secret, deploy the standalone receiver from `firebase-backend` with `firebase deploy --only functions:speakly-next:agoraRtcEvents --project <project-id>`. The alternate `apiV2` route uses the configuration from its own most recent deployment.
+
+### Agora health check returns 590
+
+In the Agora Console, select the notification region nearest Firebase `us-central1`, then run the check again. Compare the exact attempt time with the `agoraRtcEvents` execution logs. A `401` in Firebase points to signature verification. If the function starts, check how long it takes to return HTTP 200. If there is no invocation at that time, try the existing `https://us-central1-recent-chat-7fd34.cloudfunctions.net/apiV2/agora/rtc-events` route with the same signing secret. If neither endpoint shows an invocation, send Agora Support the attempt timestamp with timezone, selected region, receiving URL, and error code. [Agora webhook health check](https://docs.agora.io/en/realtime-media/rtc/build/optimize-and-operate/receive-notifications#enable-notifications)
+
+## Check a call manually
+
+1. Use updated builds on both devices and place a call with enough wallet balance to charge a minute. Promo credit is accepted.
+2. Hang up on either device and confirm the peer exits the call. Agora callbacks can be found with the Firebase log filter `jsonPayload.message="Agora RTC callback" AND jsonPayload.callId="<callId>"`.
+3. Check for `Call earnings credited from recorded charges` and confirm the host earnings entry at `speakly/users/<hostUid>/expertEarnings/verifiedCreditedCalls/<callId>`. Both users can see the charged call in their call history.

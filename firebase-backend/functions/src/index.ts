@@ -1,14 +1,15 @@
-import { onRequest } from 'firebase-functions/v1/https';
-import { logger } from 'firebase-functions';
+import { logger, https } from 'firebase-functions/v1';
 import express, { Request, Response } from 'express';
 import * as admin from 'firebase-admin';
 import { RECHARGE_PACKS } from './constants';
 import {
   FIREBASE_DATABASE_URL,
   FIREBASE_PROJECT_ID,
-  getFirebaseServiceAccount,
   MSG91_AUTH_KEY,
   MSG91_WIDGET_ID,
+  MSG91_WIDGET_API_URL,
+  MSG91_VERIFY_ACCESS_TOKEN_URL,
+  OUTBOUND_IP_URL,
 } from './secrets';
 import {
   generatePaymentHash,
@@ -20,7 +21,6 @@ import {
   listUserPaymentsForAdmin,
   payuWebhook,
   razorpayWebhook,
-  reconcilePayuPayments,
   verifyPayment,
 } from './payments';
 import {
@@ -29,23 +29,23 @@ import {
   getMyExpertCompensation,
   notifyExpertApproval,
   notifyAdminsOfExpertApplication,
-  notifyAdminsOnExpertApplicationCreated,
   requireAdmin,
   settleExpertEarnings,
   updateExpertCompensation,
 } from './expertCompensation';
-import { notifyAdminsOnUserOnboarded } from './onboardingNotifications';
-import { cleanupStaleCalls, closeVerifiedCall, isDatabaseKey } from './staleCalls';
+import { closeVerifiedCall, endVerifiedCallRoom, isDatabaseKey } from './staleCalls';
 import { endCallForAdmin } from './adminCalls';
 import { generateLegacyAgoraTokens } from './legacyAgora';
-import { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';
 import {
   chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
-  settleVerifiedCalls, verifyAgoraCallback,
+  verifyAgoraCallback,
 } from './verifiedCalls';
 import { claimSignupOffer, reserveVerifiedWithdrawal, processVerifiedWithdrawal } from './verifiedWallet';
 
 const app = express();
+const handleAgoraRtcEvent = async (req: Request, res: Response) => {
+  await verifyAgoraCallback(req, res, endVerifiedCallRoom);
+};
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
@@ -54,7 +54,6 @@ const FIREBASE_DATA_ROOT = 'speakly';
 const HOST_FOLLOW_UP_MAX_LENGTH = 240;
 
 admin.initializeApp({
-  credential: admin.credential.cert(getFirebaseServiceAccount()),
   projectId: FIREBASE_PROJECT_ID,
   databaseURL: FIREBASE_DATABASE_URL,
 });
@@ -70,7 +69,7 @@ function normalizePhone(phone: string): string {
 
 app.get('/myIp', async (_req, res) => {
   try {
-    const response = await fetch('https://api.ipify.org?format=json');
+    const response = await fetch(OUTBOUND_IP_URL);
     const data = await response.json();
 
     logger.info('Firebase outbound IP', data);
@@ -401,7 +400,7 @@ app.post('/calls/verified', createVerifiedCall);
 app.get('/calls/:callId/rtc-token', getVerifiedCallToken);
 app.post('/calls/:callId/charge-minute', chargeVerifiedCall);
 app.post('/calls/:callId/close', closeVerifiedCall);
-app.post('/agora/rtc-events', verifyAgoraCallback);
+app.post('/agora/rtc-events', handleAgoraRtcEvent);
 app.post('/offers/signup/claim', claimSignupOffer);
 app.post('/withdrawals/verified', reserveVerifiedWithdrawal);
 app.post('/admin/withdrawals/:requestId/verified', processVerifiedWithdrawal);
@@ -450,7 +449,7 @@ app.post('/sendOtp', async (req: Request, res: Response) => {
     }
 
     const response = await fetch(
-      'https://api.msg91.com/api/v5/widget/sendOtp',
+      `${MSG91_WIDGET_API_URL}/sendOtp`,
       {
         method: 'POST',
         headers: {
@@ -560,7 +559,7 @@ app.post('/verifyOtp', async (req: Request, res: Response) => {
     // ==========================================
 
     const verifyOtpResponse = await fetch(
-      'https://api.msg91.com/api/v5/widget/verifyOtp',
+      `${MSG91_WIDGET_API_URL}/verifyOtp`,
       {
         method: 'POST',
         headers: {
@@ -609,7 +608,7 @@ app.post('/verifyOtp', async (req: Request, res: Response) => {
     // ==========================================
 
     const verifyAccessTokenResponse = await fetch(
-      'https://control.msg91.com/api/v5/widget/verifyAccessToken',
+      MSG91_VERIFY_ACCESS_TOKEN_URL,
       {
         method: 'POST',
         headers: {
@@ -739,7 +738,7 @@ app.post('/resendOtp', async (req: Request, res: Response) => {
 
     body.retryChannel = 11;
     const response = await fetch(
-      'https://api.msg91.com/api/v5/widget/retryOtp',
+      `${MSG91_WIDGET_API_URL}/retryOtp`,
       {
         method: 'POST',
         headers: {
@@ -807,19 +806,7 @@ app.get('/', (_req: Request, res: Response) => {
 });
 
 // ============================================
-// FIREBASE FUNCTION
+// FIREBASE FUNCTIONS
 // ============================================
-export {
-  reconcilePayuPayments,
-  notifyAdminsOnExpertApplicationCreated,
-  notifyAdminsOnUserOnboarded,
-  cleanupStaleCalls,
-  settleVerifiedCalls,
-  notifyAllUsersWhenExpertOnline,
-};
-export const api = onRequest(
-  {
-    cors: true,
-  },
-  app,
-);
+export const apiV2 = https.onRequest({ cors: true }, app);
+export const agoraRtcEvents = https.onRequest(handleAgoraRtcEvent);

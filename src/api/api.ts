@@ -1,7 +1,13 @@
 import auth from '@react-native-firebase/auth';
 
 export const API_BASE_URL =
-  'https://us-central1-recent-chat-7fd34.cloudfunctions.net/api';
+  'https://us-central1-recent-chat-7fd34.cloudfunctions.net/apiV2';
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 class Api {
   private async request<T>(
@@ -30,8 +36,9 @@ class Api {
         throw new Error('The server returned an invalid response.');
       }
       if (!response.ok || json.success === false) {
-        throw new Error(
+        throw new ApiError(
           json.message || json.error || `Request failed (${response.status})`,
+          response.status,
         );
       }
       return json as T;
@@ -173,11 +180,33 @@ class Api {
 
 
 
-  createVerifiedCall(callId: string, hostUid: string) {
-    return this.post<{ channelName: string; callerRtcUid: number; hostRtcUid: number; rate: number }>(
-      '/calls/verified',
-      { callId, hostUid },
-    );
+  async createVerifiedCall(callId: string, hostUid: string) {
+    try {
+      return await this.post<{
+        channelName: string;
+        callerRtcUid: number;
+        hostRtcUid: number;
+        rate: number;
+      }>('/calls/verified', { callId, hostUid });
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.status === 503 &&
+        error.message === 'Verified calls are unavailable'
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  generateLegacyAgoraTokens(channelName: string) {
+    return this.post<{
+      appId: string;
+      channelName: string;
+      male: { uid: number; token: string };
+      female: { uid: number; token: string };
+    }>('/generateAgoraToken', { channelName });
   }
 
   getVerifiedCallToken(callId: string) {

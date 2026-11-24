@@ -3,14 +3,15 @@ import Api from '../api/api';
 import firebaseDatabase from '@react-native-firebase/database';
 import { scopedDatabase as database } from './firebase';
 import { normalizeCallRate } from '../constants/constants';
-import {
-  sendIncomingCallPush,
-} from '../api/calls';
+import { sendIncomingCallPush } from '../api/calls';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FEMALE_AVAILABILITY_KEY = 'femaleAvailabilityEnabled';
+const CALL_MINUTE_MS = 60 * 1000;
 export const CALL_IDLE_TIMEOUT_MS = 120 * 1000;
 export const HOST_CALL_COMPLETION_LIMIT = 50;
+
+export const legacyCallChannel = (callId: string) => `call_${callId}`;
 
 export const getCallProgressTime = (
   room: Pick<Room, 'updatedAt' | 'callStartedAt'>,
@@ -65,6 +66,7 @@ export interface Room {
   roomId: string;
   currentCallId: string;
   agora: {
+    appId?: string;
     channelName?: string;
     male: {
       uid: number;
@@ -83,6 +85,7 @@ export interface Room {
   callRequestedAt?: number | null;
   callStartedAt?: number | null;
   chargedAmount?: number | null;
+  legacyLastChargedAt?: number | null;
   callRatePerMinute?: number;
   callSettled?: boolean | null;
 }
@@ -174,6 +177,7 @@ class RoomService {
             male: null,
             callStartedAt: null,
             chargedAmount: null,
+            legacyLastChargedAt: null,
             callSettled: null,
             updatedAt: Date.now(),
           };
@@ -376,7 +380,27 @@ class RoomService {
       throw new Error('Unable to create call.');
     }
     const verified = await Api.createVerifiedCall(callId, femaleUid);
-    const callRatePerMinute = verified.rate;
+    let callRatePerMinute: number;
+    let agora: Room['agora'];
+    if (verified) {
+      callRatePerMinute = verified.rate;
+      agora = {
+        channelName: verified.channelName,
+        male: { uid: verified.callerRtcUid, token: '' },
+        female: { uid: verified.hostRtcUid, token: '' },
+      };
+    } else {
+      const host = await this.getUser(femaleUid);
+      callRatePerMinute = normalizeCallRate(host.profile?.price);
+      if (Number(male.wallet?.balance || 0) < callRatePerMinute) {
+        throw new Error('Insufficient wallet balance');
+      }
+      const channelName = legacyCallChannel(callId);
+      agora = await Api.generateLegacyAgoraTokens(channelName);
+      if (agora.channelName !== channelName) {
+        throw new Error('Unable to initialize the call.');
+      }
+    }
 
     let transactionInvocationCount = 0;
 
@@ -416,6 +440,7 @@ class RoomService {
       room.callRequestedAt = Date.now();
       room.callStartedAt = null;
       room.chargedAmount = 0;
+      room.legacyLastChargedAt = null;
       room.callSettled = null;
       room.male = {
         uid: firebaseUser.uid,
@@ -428,11 +453,7 @@ class RoomService {
         price: callRatePerMinute,
       };
       room.callRatePerMinute = callRatePerMinute;
-      room.agora = {
-        channelName: verified.channelName,
-        male: { uid: verified.callerRtcUid, token: '' },
-        female: { uid: verified.hostRtcUid, token: '' },
-      };
+      room.agora = agora;
 
       room.updatedAt = Date.now();
       return room;
@@ -563,8 +584,12 @@ class RoomService {
     const room = transaction.snapshot.val() as Room | null;
     if (transaction.committed && room) {
       const callId = room.currentCallId;
-      if (callId) this.requestVerifiedClose(callId);
       this.scheduleRoomReset(femaleUid, 'men_rejected');
+      if (room.agora?.channelName === legacyCallChannel(callId)) {
+        await this.saveLegacyCallHistory(room, Date.now());
+      } else if (callId) {
+        this.requestVerifiedClose(callId);
+      }
     }
   }
 
@@ -612,9 +637,54 @@ class RoomService {
     await presenceRef.remove();
   }
 
-  async chargeCallMinute(callId: string): Promise<boolean> {
+  async chargeCallMinute(
+    femaleUid: string,
+    callId: string,
+    isLegacyCall: boolean,
+  ): Promise<boolean> {
     if (!callId) return false;
-    return (await Api.chargeVerifiedCall(callId)).charged;
+    if (!isLegacyCall) return (await Api.chargeVerifiedCall(callId)).charged;
+
+    const { uid } = this.getCurrentUser();
+    const roomRef = database().ref(`rooms/${femaleUid}`);
+    const now = Date.now();
+    const canCharge = (room: Room | null): room is Room =>
+      room?.status === 'active' &&
+      room.currentCallId === callId &&
+      room.agora?.channelName === legacyCallChannel(callId) &&
+      room.male?.uid === uid &&
+      now - getCallProgressTime(room, now) <= CALL_IDLE_TIMEOUT_MS;
+    const minuteAlreadyPaid = (room: Room) =>
+      now - Number(room.legacyLastChargedAt || 0) < CALL_MINUTE_MS;
+
+    const room = (await roomRef.once('value')).val() as Room | null;
+    if (!canCharge(room)) return false;
+    if (minuteAlreadyPaid(room)) return true;
+
+    const rate = normalizeCallRate(room.callRatePerMinute);
+    const balanceRef = database().ref(`users/${uid}/wallet/balance`);
+    const debit = await balanceRef.transaction(balance => {
+      if (balance === null) return null;
+      const currentBalance = Number(balance);
+      if (currentBalance >= rate) return currentBalance - rate;
+    });
+    if (!debit.committed || !debit.snapshot.exists()) return false;
+
+    const billingUpdate = await roomRef.transaction(current => {
+      if (current === null) return null;
+      if (!canCharge(current) || minuteAlreadyPaid(current)) return;
+      return {
+        ...current,
+        chargedAmount: Number(current.chargedAmount || 0) + rate,
+        legacyLastChargedAt: firebaseDatabase.ServerValue.TIMESTAMP,
+        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
+      };
+    });
+    if (billingUpdate.committed && billingUpdate.snapshot.exists()) return true;
+
+    await balanceRef.transaction(balance => Number(balance || 0) + rate);
+    const current = billingUpdate.snapshot.val() as Room | null;
+    return canCharge(current) && minuteAlreadyPaid(current);
   }
 
   private requestVerifiedClose(callId: string) {
@@ -623,8 +693,8 @@ class RoomService {
     );
   }
 
-  async endCall(femaleUid: string, callId: string) {
-    this.requestVerifiedClose(callId);
+  async endCall(femaleUid: string, callId: string, isLegacyCall: boolean) {
+    if (!isLegacyCall) this.requestVerifiedClose(callId);
     const roomRef = database().ref(`rooms/${femaleUid}`);
     const endedAt = Date.now();
     const transaction = await roomRef.transaction(room => {
@@ -660,6 +730,35 @@ class RoomService {
     this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(
       error => console.warn('Unable to record expert activity:', error),
     );
+    if (room.agora?.channelName === legacyCallChannel(callId)) {
+      await this.saveLegacyCallHistory(room, endedAt);
+    }
+  }
+
+  private async saveLegacyCallHistory(room: Room, endedAt: number) {
+    if (!room.currentCallId || !room.male?.uid || !room.female?.uid) return;
+
+    const rate = normalizeCallRate(room.callRatePerMinute);
+    const recordedAmount = Number(room.chargedAmount);
+    const billedMinutes =
+      Number.isFinite(recordedAmount) && recordedAmount > 0
+        ? Math.round(recordedAmount / rate)
+        : 0;
+    const history: CallHistory = {
+      callId: room.currentCallId,
+      startedAt: room.callRequestedAt || room.callStartedAt || room.createdAt,
+      endedAt,
+      duration: billedMinutes * CALL_MINUTE_MS,
+      amount: billedMinutes * rate,
+      callRatePerMinute: rate,
+      status: billedMinutes > 0 ? 'Completed' : 'Missed',
+      maleInfo: room.male,
+      femaleInfo: room.female,
+    };
+    await database().ref().update({
+      [`callHistory/${room.male.uid}/${room.currentCallId}`]: history,
+      [`callHistory/${room.female.uid}/${room.currentCallId}`]: history,
+    });
   }
 
   async getCallHistory() {

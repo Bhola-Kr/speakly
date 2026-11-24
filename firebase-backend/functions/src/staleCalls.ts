@@ -87,15 +87,11 @@ export const finalizeEndedCall = async (expertUid: string, endedRoom: any) => {
   }
 };
 
-export const closeVerifiedCall = authenticatedCallRoute(async (req, res, uid) => {
-  const callId = req.params.callId;
-  if (!callIdIsValid(callId)) {
-    return res.status(400).json({ success: false, message: 'Invalid call' });
-  }
-  const session = await markVerifiedCallEnded(callId, uid);
-  if (!session) return res.json({ success: true });
-
-  const expertUid = session.host.uid;
+export async function endVerifiedCallRoom(
+  callId: string,
+  expertUid: string,
+  callerUid: string,
+) {
   const result = await admin
     .database()
     .ref(`${DATA_ROOT}/rooms/${expertUid}`)
@@ -104,24 +100,33 @@ export const closeVerifiedCall = authenticatedCallRoute(async (req, res, uid) =>
       if (
         room.currentCallId !== callId ||
         room.female?.uid !== expertUid ||
-        room.male?.uid !== session.caller.uid ||
+        room.male?.uid !== callerUid ||
         !['accepted', 'active'].includes(room.status)
       ) {
         return undefined;
       }
-      return { ...room, status: 'ended', updatedAt: Date.now() };
+      return { ...room, status: 'ended', callSettled: false, updatedAt: Date.now() };
     });
   const room = result.snapshot.val();
   if (
     room?.status === 'ended' &&
     room.currentCallId === callId &&
     room.female?.uid === expertUid &&
-    room.male?.uid === session.caller.uid
+    room.male?.uid === callerUid
   ) {
     const wait = Math.min(1000, Number(room.updatedAt) + 1000 - Date.now());
     if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
     await finalizeEndedCall(expertUid, room);
   }
+}
+
+export const closeVerifiedCall = authenticatedCallRoute(async (req, res, uid) => {
+  const callId = req.params.callId;
+  if (!callIdIsValid(callId)) {
+    return res.status(400).json({ success: false, message: 'Invalid call' });
+  }
+  const session = await markVerifiedCallEnded(callId, uid);
+  if (session) await endVerifiedCallRoom(callId, session.host.uid, session.caller.uid);
   return res.json({ success: true });
 });
 

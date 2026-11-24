@@ -41,9 +41,10 @@ import {
   stopCallRuntime,
   setCallInterval,
 } from '../../utils/callRuntime';
+import { stopAgoraCall, waitForAgoraTeardown } from '../../utils/agoraCallTeardown';
 import Colors from '../../constants/colors';
 import { copy } from '../../constants/strings';
-import RoomService from '../../firebase/RoomService';
+import RoomService, { legacyCallChannel } from '../../firebase/RoomService';
 import {
   getFemaleAvatar,
   getMaleAvatar,
@@ -75,6 +76,7 @@ type Props = {
 
 const LOW_BALANCE_MINUTES = 3;
 const BILLING_INTERVAL_MS = 60 * 1000;
+const LEGACY_AGORA_APP_ID = '7987e176f76542f4b8998d6e8e88f5db';
 
 const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const { user } = useUser();
@@ -124,7 +126,13 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const channelName = String(routeChannelName || agora?.channelName || '');
   const callRatePerMinute = normalizeCallRate(routeCallRate);
 
-  const uid = gender === 'male' ? agora?.male?.uid : agora?.female?.uid;
+  const isLegacyCall = Boolean(
+    callId && channelName === legacyCallChannel(callId),
+  );
+  const participant = gender === 'male' ? agora?.male : agora?.female;
+  const uid = participant?.uid;
+  const legacyToken = participant?.token;
+  const legacyAppId = agora?.appId || LEGACY_AGORA_APP_ID;
   const remoteUid = gender === 'male' ? agora?.female?.uid : agora?.male?.uid;
   const isCaller = gender === 'male';
   const tamilName = String(routeTamilName || '').trim();
@@ -383,7 +391,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       callEndedRef.current = true;
       const endingRoom =
         updateRoom && femaleUid && callId
-          ? RoomService.endCall(femaleUid, callId).catch(error =>
+          ? RoomService.endCall(femaleUid, callId, isLegacyCall).catch(error =>
               console.error('Unable to update ended call:', error),
             )
           : undefined;
@@ -416,8 +424,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
       const rtcEngine = engine.current;
       engine.current = null;
-      rtcEngine?.leaveChannel();
-      rtcEngine?.release();
+      if (rtcEngine) stopAgoraCall(rtcEngine);
       stopCallRuntime();
 
       if (callId) {
@@ -469,6 +476,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       femaleUid,
       gender,
       isCaller,
+      isLegacyCall,
       onFinished,
       pauseBilling,
       stopTimer,
@@ -531,17 +539,21 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     billingChargeInProgressRef.current = true;
 
     try {
-      const charged = await RoomService.chargeCallMinute(callId);
+      const charged = await RoomService.chargeCallMinute(
+        femaleUid,
+        callId,
+        isLegacyCall,
+      );
       if (charged) minuteChargedRef.current = true;
       return charged;
     } catch (error) {
-      console.warn('Unable to charge verified call:', error);
+      console.warn('Unable to charge call:', error);
       await finishCall(true);
       return false;
     } finally {
       billingChargeInProgressRef.current = false;
     }
-  }, [callId, finishCall]);
+  }, [callId, femaleUid, finishCall, isLegacyCall]);
 
   const startBilling = useCallback(async () => {
     if (
@@ -591,10 +603,10 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     }
   }, [chargeNextMinute, endForInsufficientBalance, gender]);
 
-  const initializeAgora = useCallback(async () => {
+  const initializeAgora = useCallback(async (isCancelled: () => boolean) => {
     const permission = await requestPermission();
 
-    if (callEndedRef.current) {
+    if (isCancelled() || callEndedRef.current) {
       return;
     }
 
@@ -604,23 +616,35 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       return;
     }
 
-    if (!callId || !channelName.startsWith('verified_')) {
-      Alert.alert('Call Error', 'Both participants need the latest app version.');
+    if (!callId || (!isLegacyCall && channelName !== `verified_${callId}`)) {
+      Alert.alert('Call Error', 'Unable to initialize the call.');
       await finishCall();
       return;
     }
-    const credentials = await Api.getVerifiedCallToken(callId);
-    if (callEndedRef.current) return;
-    if (credentials.channelName !== channelName || !credentials.token ||
-        credentials.uid !== uid || !remoteUid || uid === remoteUid) {
-      Alert.alert('Call Error', 'Unable to verify this call.');
+    const credentials = isLegacyCall
+      ? { appId: legacyAppId, channelName, uid, token: legacyToken }
+      : await Api.getVerifiedCallToken(callId);
+    if (isCancelled() || callEndedRef.current) return;
+    if (
+      credentials.channelName !== channelName ||
+      !credentials.token ||
+      !credentials.uid ||
+      credentials.uid !== uid ||
+      !remoteUid ||
+      uid === remoteUid
+    ) {
+      Alert.alert('Call Error', 'Unable to initialize the call.');
       await finishCall();
       return;
     }
 
+    await waitForAgoraTeardown();
+    if (isCancelled() || callEndedRef.current) return;
+
     try {
       await startCallRuntime();
     } catch (error) {
+      if (isCancelled() || callEndedRef.current) return;
       console.error('Unable to start background call service:', error);
       Alert.alert(
         'Unable to start call',
@@ -629,7 +653,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       await finishCall();
       return;
     }
-    if (callEndedRef.current) {
+    if (isCancelled() || callEndedRef.current) {
       stopCallRuntime();
       return;
     }
@@ -641,10 +665,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     });
 
     rtcEngine.enableAudio();
-
-    rtcEngine.setChannelProfile(ChannelProfileType.ChannelProfileCommunication);
-
-    rtcEngine.setClientRole(ClientRoleType.ClientRoleBroadcaster);
 
     rtcEngine.setEnableSpeakerphone(false);
 
@@ -719,7 +739,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         if (offlineUid !== remoteUid) return;
         remoteAudioReadyRef.current = false;
         if (reason === UserOfflineReasonType.UserOfflineQuit) {
-          finishCallFromRemote(true, 'The host ended the call.');
+          finishCallFromRemote(true, 'The call has ended.');
         } else {
           connectedRef.current = false;
           setConnected(false);
@@ -788,7 +808,12 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     engine.current = rtcEngine;
 
     rtcEngine.joinChannel(credentials.token, channelName, credentials.uid, {
+      channelProfile: isLegacyCall
+        ? ChannelProfileType.ChannelProfileCommunication
+        : ChannelProfileType.ChannelProfileLiveBroadcasting,
       clientRoleType: ClientRoleType.ClientRoleBroadcaster,
+      publishMicrophoneTrack: true,
+      autoSubscribeAudio: true,
     });
   }, [
     callRatePerMinute,
@@ -798,6 +823,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     finishCall,
     finishCallFromRemote,
     isCaller,
+    isLegacyCall,
+    legacyAppId,
+    legacyToken,
     gender,
     requestPermission,
     pauseBilling,
@@ -945,13 +973,16 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   };
 
   useEffect(() => {
+    let cancelled = false;
     callEndedRef.current = false;
-    initializeAgora().catch(async error => {
+    initializeAgora(() => cancelled).catch(async error => {
+      if (cancelled) return;
       console.error('Unable to initialize call:', error);
       await finishCall();
     });
 
     return () => {
+      cancelled = true;
       callEndedRef.current = true;
       peerRecoveryRef.current?.();
       peerRecoveryRef.current = null;
@@ -967,11 +998,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         );
       }
 
-      if (engine.current) {
-        engine.current.leaveChannel();
-        engine.current.release();
-        engine.current = null;
-      }
+      const rtcEngine = engine.current;
+      engine.current = null;
+      if (rtcEngine) stopAgoraCall(rtcEngine);
     };
   }, [
     callId,

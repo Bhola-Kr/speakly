@@ -10,10 +10,12 @@ import { logger } from 'firebase-functions';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { RECHARGE_PACKS } from './constants';
 import {
-  getRuntimeProjectId,
+  PAYU_CALLBACK_URL,
   PAYU_ENVIRONMENT,
   PAYU_MERCHANT_KEY,
   PAYU_MERCHANT_SALT,
+  PAYU_POST_SERVICE_URLS,
+  RAZORPAY_API_URL,
   RAZORPAY_KEY_ID,
   RAZORPAY_KEY_SECRET,
   RAZORPAY_WEBHOOK_SECRET,
@@ -87,10 +89,7 @@ const sha512 = (value: string) =>
 const paymentEnvironment = () =>
   PAYU_ENVIRONMENT === 'production' ? 'production' : 'test';
 
-const postServiceUrl = () =>
-  paymentEnvironment() === 'production'
-    ? 'https://info.payu.in/merchant/postservice.php?form=2'
-    : 'https://test.payu.in/merchant/postservice.php?form=2';
+const postServiceUrl = () => PAYU_POST_SERVICE_URLS[paymentEnvironment()];
 
 const getBearerToken = (req: Request) => {
   const header = req.headers.authorization || '';
@@ -295,7 +294,7 @@ const razorpayCredentials = () => {
 
 const razorpayRequest = async (path: string, init?: RequestInit) => {
   const { keyId, keySecret } = razorpayCredentials();
-  const response = await fetch(`https://api.razorpay.com/v1${path}`, {
+  const response = await fetch(`${RAZORPAY_API_URL}${path}`, {
     ...init,
     headers: {
       Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
@@ -536,9 +535,6 @@ export const initiatePayment = async (req: Request, res: Response) => {
       packId,
       amount: pack.amount,
     });
-    const callbackBase = `https://us-central1-${
-      getRuntimeProjectId()
-    }.cloudfunctions.net/api/payu/callback`;
     return res.status(201).json({
       success: true,
       data: {
@@ -551,10 +547,10 @@ export const initiatePayment = async (req: Request, res: Response) => {
           firstName,
           email,
           phone,
-          android_surl: callbackBase,
-          android_furl: callbackBase,
-          ios_surl: callbackBase,
-          ios_furl: callbackBase,
+          android_surl: PAYU_CALLBACK_URL,
+          android_furl: PAYU_CALLBACK_URL,
+          ios_surl: PAYU_CALLBACK_URL,
+          ios_furl: PAYU_CALLBACK_URL,
           environment: paymentEnvironment() === 'production' ? '0' : '1',
           userCredential: `${PAYU_MERCHANT_KEY}:${uid}`,
           userToken: uid,
