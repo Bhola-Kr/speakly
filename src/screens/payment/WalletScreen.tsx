@@ -17,10 +17,7 @@ import {
 } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
-import {
-  SafeAreaView,
-  useSafeAreaInsets,
-} from 'react-native-safe-area-context';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import Colors from '../../constants/colors';
 import GradientButton from '../../components/GradientButton';
@@ -45,7 +42,6 @@ import type { CallFollowUpIntent } from '../../types/callFollowUp';
 const DEFAULT_RECHARGE_AMOUNT = 50;
 
 const WalletScreen = ({ navigation, route }: any) => {
-  const insets = useSafeAreaInsets();
   const { user } = useUser();
   const [packs, setPacks] = useState<RechargePack[]>([]);
   const [selectedPack, setSelectedPack] = useState<RechargePack | null>(null);
@@ -470,12 +466,7 @@ const WalletScreen = ({ navigation, route }: any) => {
       </ScrollView>
 
       {!!selectedPack && (
-        <View
-          style={[
-            styles.bottomContainer,
-            { paddingBottom: Math.max(insets.bottom, 24) },
-          ]}
-        >
+        <View style={styles.bottomContainer}>
           <View style={styles.summaryRow}>
             <View>
               <Text style={styles.summaryTitle}>Speakly Balance</Text>
@@ -588,13 +579,13 @@ const styles = StyleSheet.create({
   },
 
   scrollContent: {
-    paddingBottom: 340,
+    paddingBottom: 16,
   },
 
   continueCard: {
     marginHorizontal: 20,
-    marginTop: 14,
-    padding: 16,
+    marginTop: 8,
+    padding: 12,
     borderRadius: 18,
     borderWidth: 1,
     borderColor: Colors.primaryLight,
@@ -627,17 +618,17 @@ const styles = StyleSheet.create({
   },
 
   paymentButton: {
-    marginTop: 12,
+    height: 44,
   },
 
   gatewayRow: {
     flexDirection: 'row',
     gap: 10,
-    marginTop: 14,
+    marginTop: 8,
   },
 
   gatewayStatus: {
-    marginTop: 14,
+    marginTop: 8,
     textAlign: 'center',
     color: Colors.subText,
   },
@@ -648,7 +639,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
-    paddingVertical: 10,
+    paddingVertical: 7,
     borderWidth: 1,
     borderColor: Colors.border,
     borderRadius: 12,
@@ -673,7 +664,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 20,
-    paddingVertical: 18,
+    paddingVertical: 9,
   },
 
   headerTitle: {
@@ -704,17 +695,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 10,
     borderRadius: 18,
     marginHorizontal: 16,
-    marginTop: 16,
+    marginTop: 6,
   },
 
   balanceIcon: {
-    width: 50,
-    height: 50,
+    width: 40,
+    height: 40,
     marginRight: 12,
-    borderRadius: 25,
+    borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: Colors.overlayWhite18,
@@ -731,7 +722,7 @@ const styles = StyleSheet.create({
   },
 
   balanceAmount: {
-    fontSize: 28,
+    fontSize: 24,
     fontWeight: '700',
     color: Colors.white,
     marginVertical: 2,
@@ -742,19 +733,19 @@ const styles = StyleSheet.create({
     color: Colors.overlayWhite90,
   },
   section: {
-    marginTop: 20,
+    marginTop: 14,
     paddingHorizontal: 20,
   },
 
   sectionTitle: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '700',
     color: Colors.text,
   },
 
   sectionSubTitle: {
-    marginTop: 5,
-    fontSize: 13,
+    marginTop: 3,
+    fontSize: 12,
     color: Colors.subText,
   },
 
@@ -762,7 +753,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    marginTop: 10,
+    marginTop: 8,
   },
 
   packsStatus: {
@@ -776,7 +767,7 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     marginTop: 2,
     paddingHorizontal: 18,
-    paddingVertical: 11,
+    paddingVertical: 8,
     borderRadius: 16,
     flexDirection: 'row',
     alignItems: 'center',
@@ -793,8 +784,9 @@ const styles = StyleSheet.create({
     width: '48%',
     backgroundColor: Colors.white,
     borderRadius: 15,
-    padding: 10,
-    marginBottom: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 8,
     borderWidth: 1,
     borderColor: Colors.border,
 
@@ -820,7 +812,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: 50,
-    marginBottom: 5,
+    marginBottom: 3,
   },
 
   badgeText: {
@@ -842,8 +834,8 @@ const styles = StyleSheet.create({
   },
 
   amount: {
-    marginTop: 3,
-    fontSize: 21,
+    marginTop: 2,
+    fontSize: 20,
     fontWeight: '800',
     color: Colors.text,
   },
@@ -858,7 +850,7 @@ const styles = StyleSheet.create({
   divider: {
     height: 1,
     backgroundColor: Colors.border,
-    marginVertical: 8,
+    marginVertical: 4,
   },
 
   receiveLabel: {
@@ -873,14 +865,11 @@ const styles = StyleSheet.create({
   },
 
   bottomContainer: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
+    flexShrink: 0,
     backgroundColor: Colors.white,
     paddingHorizontal: 20,
-    paddingTop: 18,
-    paddingBottom: 24,
+    paddingTop: 10,
+    paddingBottom: 10,
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
 
@@ -914,14 +903,15 @@ const styles = StyleSheet.create({
   },
 
   summaryBonus: {
-    marginTop: 6,
+    marginTop: 2,
     color: Colors.secondary,
+    fontSize: 12,
     fontWeight: '500',
   },
 
   trustCard: {
-    marginTop: 14,
-    padding: 12,
+    marginTop: 8,
+    padding: 8,
     borderRadius: 14,
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -937,10 +927,10 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   trustText: {
-    marginTop: 2,
+    marginTop: 1,
     color: Colors.textSecondary,
     fontSize: 12,
-    lineHeight: 17,
+    lineHeight: 15,
   },
 
   payAmount: {
