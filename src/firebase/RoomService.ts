@@ -477,6 +477,7 @@ class RoomService {
       .then(response => {
         if (!response?.success || response.delivered === false) return;
         return roomRef.transaction(room => {
+          if (room === null) return null;
           if (
             !room ||
             room.status !== 'calling' ||
@@ -547,6 +548,7 @@ class RoomService {
     const roomRef = database().ref(`rooms/${femaleUid}`);
 
     const transaction = await roomRef.transaction(room => {
+      if (room === null) return null;
       if (!room || !['calling', 'ringing'].includes(room.status)) {
         return;
       }
@@ -558,8 +560,9 @@ class RoomService {
       };
     });
 
-    if (transaction.committed) {
-      const callId = transaction.snapshot.val()?.currentCallId;
+    const room = transaction.snapshot.val() as Room | null;
+    if (transaction.committed && room) {
+      const callId = room.currentCallId;
       if (callId) this.requestVerifiedClose(callId);
       this.scheduleRoomReset(femaleUid, 'men_rejected');
     }
@@ -621,9 +624,12 @@ class RoomService {
   }
 
   async endCall(femaleUid: string, callId: string) {
+    this.requestVerifiedClose(callId);
     const roomRef = database().ref(`rooms/${femaleUid}`);
     const endedAt = Date.now();
     const transaction = await roomRef.transaction(room => {
+      // RTDB can supply null before fetching the current room from the server.
+      if (room === null) return null;
       if (
         !room ||
         room.currentCallId !== callId ||
@@ -642,16 +648,14 @@ class RoomService {
       };
     });
 
-    if (!transaction.committed) {
+    const room = transaction.snapshot.val() as Room | null;
+    if (!transaction.committed || !room) {
       return;
     }
-
-    const room = transaction.snapshot.val() as Room;
 
     this.restoreHostStatusAfterCall(femaleUid).catch(error =>
       console.warn('Unable to restore host status after call:', error),
     );
-    this.requestVerifiedClose(callId);
     this.scheduleRoomReset(femaleUid, 'ended', callId);
     this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(
       error => console.warn('Unable to record expert activity:', error),

@@ -35,12 +35,12 @@ import {
   updateExpertCompensation,
 } from './expertCompensation';
 import { notifyAdminsOnUserOnboarded } from './onboardingNotifications';
-import { cleanupStaleCalls, isDatabaseKey } from './staleCalls';
+import { cleanupStaleCalls, closeVerifiedCall, isDatabaseKey } from './staleCalls';
 import { endCallForAdmin } from './adminCalls';
 import { generateLegacyAgoraTokens } from './legacyAgora';
 import { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';
 import {
-  chargeVerifiedCall, closeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
+  chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
   settleVerifiedCalls, verifyAgoraCallback,
 } from './verifiedCalls';
 import { claimSignupOffer, reserveVerifiedWithdrawal, processVerifiedWithdrawal } from './verifiedWallet';

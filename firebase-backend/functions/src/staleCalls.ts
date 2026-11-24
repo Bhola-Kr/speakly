@@ -2,6 +2,8 @@ import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import {
+  authenticatedCallRoute,
+  callIdIsValid,
   isTerminalVerifiedRoom,
   markVerifiedCallEnded,
 } from './verifiedCalls.js';
@@ -84,6 +86,44 @@ export const finalizeEndedCall = async (expertUid: string, endedRoom: any) => {
     await database.ref(`${DATA_ROOT}/callPresence/${callId}`).remove();
   }
 };
+
+export const closeVerifiedCall = authenticatedCallRoute(async (req, res, uid) => {
+  const callId = req.params.callId;
+  if (!callIdIsValid(callId)) {
+    return res.status(400).json({ success: false, message: 'Invalid call' });
+  }
+  const session = await markVerifiedCallEnded(callId, uid);
+  if (!session) return res.json({ success: true });
+
+  const expertUid = session.host.uid;
+  const result = await admin
+    .database()
+    .ref(`${DATA_ROOT}/rooms/${expertUid}`)
+    .transaction(room => {
+      if (room === null) return null;
+      if (
+        room.currentCallId !== callId ||
+        room.female?.uid !== expertUid ||
+        room.male?.uid !== session.caller.uid ||
+        !['accepted', 'active'].includes(room.status)
+      ) {
+        return undefined;
+      }
+      return { ...room, status: 'ended', updatedAt: Date.now() };
+    });
+  const room = result.snapshot.val();
+  if (
+    room?.status === 'ended' &&
+    room.currentCallId === callId &&
+    room.female?.uid === expertUid &&
+    room.male?.uid === session.caller.uid
+  ) {
+    const wait = Math.min(1000, Number(room.updatedAt) + 1000 - Date.now());
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+    await finalizeEndedCall(expertUid, room);
+  }
+  return res.json({ success: true });
+});
 
 export const cleanupStaleCalls = onSchedule(
   {

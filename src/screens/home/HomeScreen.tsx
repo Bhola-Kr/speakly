@@ -88,7 +88,9 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
   const [expertsLoaded, setExpertsLoaded] = useState(false);
   const [randomCalling, setRandomCalling] = useState(false);
   const [callingUserId, setCallingUserId] = useState<string | null>(null);
-  const [loginVisible, setLoginVisible] = useState(false);
+  const [loginVisible, setLoginVisible] = useState(
+    () => route?.params?.promptSignIn === true && !auth().currentUser,
+  );
   const [guestPendingCall, setGuestPendingCall] = useState<any>(null);
   const [guestDestination, setGuestDestination] = useState<
     'Wallet' | 'ProfileSetting' | null
@@ -517,7 +519,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
       />
 
       <SignupOfferModal
-        visible={showOffer}
+        visible={showOffer && !loginVisible}
         claiming={claimingOffer}
         requiresLogin={!signedIn}
         amount={offer.amount}

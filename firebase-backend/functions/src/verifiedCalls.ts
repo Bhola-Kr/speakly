@@ -54,7 +54,7 @@ type DebitLedger = {
 };
 const db = () => admin.database();
 const sessionRef = (id: string) => db().ref(SESSIONS + '/' + id);
-const callIdIsValid = (id: unknown): id is string =>
+export const callIdIsValid = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9_-]{20}$/.test(id);
 const uidIsValid = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
@@ -372,31 +372,32 @@ export async function isTerminalVerifiedRoom(
 export async function markVerifiedCallEnded(
   callId: string,
   participantUid: string,
-) {
-  if (!verifiedCallsEnabled() || !callIdIsValid(callId)) return;
+): Promise<Session | null> {
+  if (!verifiedCallsEnabled() || !callIdIsValid(callId)) return null;
   const now = Date.now();
-  await sessionRef(callId).transaction((session: Session | null) => {
+  const result = await sessionRef(callId).transaction((session: Session | null) => {
     if (session === null) return null;
     if (
       session.closedAt ||
       session.sealedAt ||
-      (session.caller.uid !== participantUid &&
-        session.host.uid !== participantUid)
+      !uidIsValid(session.caller?.uid) ||
+      !uidIsValid(session.host?.uid) ||
+      (session.caller.uid !== participantUid && session.host.uid !== participantUid)
     )
       return undefined;
     return { ...session, closedAt: now, readyAt: now + CALLBACK_GRACE_MS };
   });
+  const session = result.snapshot.val() as Session | null;
+  if (
+    session &&
+    uidIsValid(session.caller?.uid) &&
+    uidIsValid(session.host?.uid) &&
+    (session.caller.uid === participantUid || session.host.uid === participantUid)
+  ) {
+    return session;
+  }
+  return null;
 }
-
-export const closeVerifiedCall = authenticatedCallRoute(
-  async (req, res, uid) => {
-    const id = req.params.callId;
-    if (!callIdIsValid(id))
-      return res.status(400).json({ success: false, message: 'Invalid call' });
-    await markVerifiedCallEnded(id, uid);
-    return res.json({ success: true });
-  },
-);
 
 export async function verifyAgoraCallback(req: Request, res: Response) {
   const config = getVerifiedAgoraConfig();

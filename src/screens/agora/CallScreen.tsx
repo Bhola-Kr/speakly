@@ -381,6 +381,12 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       }
 
       callEndedRef.current = true;
+      const endingRoom =
+        updateRoom && femaleUid && callId
+          ? RoomService.endCall(femaleUid, callId).catch(error =>
+              console.error('Unable to update ended call:', error),
+            )
+          : undefined;
       if (!callEndTrackedRef.current) {
         callEndTrackedRef.current = true;
         const durationSeconds = callConnectedAtRef.current
@@ -451,13 +457,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         );
       }
 
-      if (updateRoom && femaleUid && callId) {
-        try {
-          await RoomService.endCall(femaleUid, callId);
-        } catch (error) {
-          console.error('Unable to update ended call:', error);
-        }
-      }
+      await endingRoom;
     },
     [
       avatarId,
