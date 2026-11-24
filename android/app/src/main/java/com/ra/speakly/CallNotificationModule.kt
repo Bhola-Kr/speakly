@@ -23,6 +23,7 @@ class CallNotificationModule(
 ) : ReactContextBaseJavaModule(reactContext) {
   companion object {
     const val CHANNEL_ID = "speakly_incoming_calls_v4"
+    private const val RINGTONE_TIMEOUT_MS = 50_000L
   }
 
   private var incomingRingtone: Ringtone? = null
@@ -89,7 +90,7 @@ class CallNotificationModule(
         play()
       }
       mainHandler.removeCallbacks(ringtoneTimeout)
-      mainHandler.postDelayed(ringtoneTimeout, 30_000)
+      mainHandler.postDelayed(ringtoneTimeout, RINGTONE_TIMEOUT_MS)
       promise.resolve(incomingRingtone != null)
     } catch (error: Exception) {
       promise.reject("CALL_RINGTONE_ERROR", error)

@@ -9,18 +9,34 @@ import Colors from '../constants/colors';
 import FemaleHomeScreen from './FemaleHomeScreen';
 import FemaleHistoryScreen from './FemaleHistoryScreen';
 import NoFeedbackTabButton from '../components/NoFeedbackTabButton';
+import { hostOnlineColors } from '../components/HostOnlineBackdrop';
+import { useUser } from '../hooks/UserContext';
 
 const Tab = createBottomTabNavigator();
 
 const ACTIVE_TEAL = Colors.primary;
 const ACTIVE_SURFACE = Colors.primaryLight;
 
-const HomeTabIcon = ({ focused }: { focused: boolean }) => (
-  <View style={[styles.iconWrap, focused && styles.activeIconWrap]}>
+const HomeTabIcon = ({
+  focused,
+  color,
+}: {
+  focused: boolean;
+  color: string;
+}) => (
+  <View
+    style={[
+      styles.iconWrap,
+      focused &&
+        (color === hostOnlineColors.dark
+          ? styles.onlineIconWrap
+          : styles.activeIconWrap),
+    ]}
+  >
     <Ionicons
       name={focused ? 'home' : 'home-outline'}
       size={25}
-      color={focused ? ACTIVE_TEAL : Colors.gray143}
+      color={color}
     />
   </View>
 );
@@ -37,6 +53,8 @@ const HistoryTabIcon = ({ focused }: { focused: boolean }) => (
 
 const FemaleBottomTabs = () => {
   const insets = useSafeAreaInsets();
+  const { user } = useUser();
+  const isOnline = user?.profile?.status === 'online';
 
   useFocusEffect(
     useCallback(() => {
@@ -119,6 +137,7 @@ const FemaleBottomTabs = () => {
         name="Home"
         component={FemaleHomeScreen}
         options={{
+          tabBarActiveTintColor: isOnline ? hostOnlineColors.dark : ACTIVE_TEAL,
           tabBarIcon: HomeTabIcon,
         }}
       />
@@ -147,5 +166,8 @@ const styles = StyleSheet.create({
   },
   activeIconWrap: {
     backgroundColor: ACTIVE_SURFACE,
+  },
+  onlineIconWrap: {
+    backgroundColor: hostOnlineColors.light,
   },
 });

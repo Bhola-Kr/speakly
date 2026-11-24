@@ -26,6 +26,8 @@ import {
 } from '../../../utils/outgoingRingback';
 import { trackCallLifecycle } from '../../../firebase/analytics';
 
+const UNANSWERED_CALL_TIMEOUT_MS = 50_000;
+
 interface Props {
   navigation: any;
   route: any;
@@ -91,7 +93,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
         timedOut.current = true;
         await RoomService.menRejectCall(femaleUid);
       }
-    }, 30000);
+    }, UNANSWERED_CALL_TIMEOUT_MS);
 
     const unsubscribe = RoomService.listenCallStatus(
       femaleUid,

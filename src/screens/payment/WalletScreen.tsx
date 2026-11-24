@@ -42,6 +42,8 @@ import {
 } from '../../firebase/analytics';
 import type { CallFollowUpIntent } from '../../types/callFollowUp';
 
+const DEFAULT_RECHARGE_AMOUNT = 50;
+
 const WalletScreen = ({ navigation, route }: any) => {
   const insets = useSafeAreaInsets();
   const { user } = useUser();
@@ -63,6 +65,9 @@ const WalletScreen = ({ navigation, route }: any) => {
   const followUpIntent = route?.params?.followUpIntent as
     | CallFollowUpIntent
     | undefined;
+  const preferredAmount =
+    Number(route?.params?.preferredAmount) || DEFAULT_RECHARGE_AMOUNT;
+  const displayedAmount = selectedPack?.amount ?? preferredAmount;
 
   // Meta InitiatedCheckout: once per opening of this screen, valued at the
   // pack pre-selected when the recharge amounts load.
@@ -111,13 +116,13 @@ const WalletScreen = ({ navigation, route }: any) => {
         }
 
         setPacks(response);
-        const preferredAmount = Number(route?.params?.preferredAmount || 20);
         setSelectedPack(
           response?.find(
             (pack: RechargePack) => Number(pack.amount) === preferredAmount,
           ) ||
             response?.find(
-              (pack: RechargePack) => Number(pack.amount) === 20,
+              (pack: RechargePack) =>
+                Number(pack.amount) === DEFAULT_RECHARGE_AMOUNT,
             ) ||
             response?.[0] ||
             null,
@@ -142,7 +147,7 @@ const WalletScreen = ({ navigation, route }: any) => {
     return () => {
       mounted = false;
     };
-  }, [route?.params?.preferredAmount]);
+  }, [preferredAmount]);
 
   const totalReceive = useMemo(() => {
     return selectedPack ? selectedPack.amount + selectedPack.bonus : 0;
@@ -337,16 +342,11 @@ const WalletScreen = ({ navigation, route }: any) => {
                 Continue with {followUpIntent.hostName}
               </Text>
               <Text style={styles.continueText}>
-                ₹{selectedPack?.amount || route?.params?.preferredAmount || 10}{' '}
-                gives you about{' '}
+                ₹{displayedAmount} gives you about{' '}
                 {Math.max(
                   1,
                   Math.floor(
-                    Number(
-                      selectedPack?.amount ||
-                        route?.params?.preferredAmount ||
-                        10,
-                    ) / Math.max(1, followUpIntent.ratePerMinute),
+                    displayedAmount / Math.max(1, followUpIntent.ratePerMinute),
                   ),
                 )}{' '}
                 more minutes at ₹{followUpIntent.ratePerMinute}/min.

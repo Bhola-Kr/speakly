@@ -28,7 +28,8 @@ import AvatarScreen from './screens/AvatarScreen';
 import BottomTabs from './screens/BottomTabs';
 import Colors from './constants/colors';
 import UI from './constants/ui';
-import { SUPPORT_EMAIL } from './constants/constants';
+import { getUserAvatar, SUPPORT_EMAIL } from './constants/constants';
+import { hostOnlineColors } from './components/HostOnlineBackdrop';
 import ProfileSettingScreen from './screens/profile/ProfileScreenSettings';
 import { EditProfileScreen } from './screens/profile/EditProfileScreen';
 import WalletScreen from './screens/payment/WalletScreen';
@@ -270,11 +271,21 @@ Thank you.`);
       );
     });
   }, [user?.phone, user?.profile?.phone, user?.uid]);
-  const statusBarAppearance = React.useMemo(
-    () => getStatusBarAppearance(activeScreen),
-    [activeScreen],
-  );
   const femaleUid = user?.isExpert === true ? String(user?.uid || '') : '';
+  const hostDashboardOnline =
+    Boolean(femaleUid) &&
+    user?.profile?.status === 'online' &&
+    ['Home', 'FemaleHome', 'OnlineRoom'].includes(activeScreen);
+  const statusBarAppearance = React.useMemo(
+    () =>
+      hostDashboardOnline
+        ? {
+            backgroundColor: hostOnlineColors.background,
+            barStyle: 'dark-content' as const,
+          }
+        : getStatusBarAppearance(activeScreen),
+    [activeScreen, hostDashboardOnline],
+  );
   const hostBusy = user?.profile?.status === 'busy';
   const syncActiveScreen = () =>
     setActiveScreen(navigationRef.getCurrentRoute()?.name ?? 'Splash');
@@ -423,8 +434,10 @@ Thank you.`);
     try {
       await RoomService.acceptCall(femaleUid);
       const room = incomingRoom;
-      await cancelIncomingCallNotification(room.currentCallId);
       setIncomingRoom(null);
+      cancelIncomingCallNotification(room.currentCallId).catch(error =>
+        console.warn('Unable to clear accepted-call notification:', error),
+      );
       if (navigationRef.isReady()) {
         navigationRef.navigate('Call', {
           gender: 'female',
@@ -612,8 +625,8 @@ Thank you.`);
           )}
           onAccept={acceptIncomingCall}
           onDecline={declineIncomingCall}
-          userName={incomingRoom?.male?.name || 'N/A'}
-          avatar=""
+          userName={incomingRoom?.male?.name || 'Caller'}
+          avatar={getUserAvatar({ profile: incomingRoom?.male })}
         />
         <Modal
           visible={deletionRequested && !deletionNoticeDismissed}

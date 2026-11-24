@@ -15,7 +15,7 @@ export default StyleSheet.create({
   },
 
   callerDecorations: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     overflow: 'hidden',
   },
 
@@ -80,12 +80,16 @@ export default StyleSheet.create({
   },
 
   safetyPlaceholder: {
-    width: 25,
-    height: 25,
+    width: 44,
+    height: 44,
+  },
+
+  callContent: {
+    flex: 1,
   },
 
   avatarContainer: {
-    flex: 1,
+    flexGrow: 1,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -334,6 +338,7 @@ export default StyleSheet.create({
     fontSize: 40,
     fontWeight: '900',
     letterSpacing: 1,
+    fontVariant: ['tabular-nums'],
   },
 
   headerCompact: {

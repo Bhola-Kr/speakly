@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   Image,
   NativeModules,
   Platform,
@@ -12,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import LinearGradient from 'react-native-linear-gradient';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 
@@ -27,6 +29,10 @@ import {
 import Colors from '../constants/colors';
 import { copy } from '../constants/strings';
 import HostCallCompletionRate from '../components/HostCallCompletionRate';
+import HostOnlineBackdrop, {
+  hostOnlineColors,
+  useHostOnlinePulse,
+} from '../components/HostOnlineBackdrop';
 
 const COLORS = {
   background: Colors.background,
@@ -76,6 +82,8 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
     tamilName && englishName && tamilName !== englishName,
   );
   const isOnline = user?.profile?.status === 'online';
+  const isFocused = useIsFocused();
+  const onlinePulse = useHostOnlinePulse(isOnline && isFocused);
   const earnings = user?.expertEarnings;
   const recordedTotal = readEarningsAmount(earnings?.total);
   const recordedBalance = readEarningsAmount(earnings?.available);
@@ -239,14 +247,18 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
+    <SafeAreaView
+      style={[styles.container, isOnline && styles.onlineContainer]}
+      edges={['top', 'left', 'right']}
+    >
+      {isOnline && <HostOnlineBackdrop pulse={onlinePulse} />}
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.content}
       >
         <View style={styles.header}>
           <View style={styles.headerCopy}>
-            <Text style={styles.greeting}>
+            <Text style={[styles.greeting, isOnline && styles.onlineAccent]}>
               {copy.host.dashboard.toUpperCase()}
             </Text>
             <Text numberOfLines={1} style={styles.userName}>
@@ -266,7 +278,10 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             }
             style={styles.avatarButton}
           >
-            <Image source={getUserAvatar(user)} style={styles.avatar} />
+            <Image
+              source={getUserAvatar(user)}
+              style={[styles.avatar, isOnline && styles.onlineAvatar]}
+            />
             <View
               style={[
                 styles.avatarStatus,
@@ -276,16 +291,31 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
           </TouchableOpacity>
         </View>
 
-        <View style={styles.statusCard}>
+        <LinearGradient
+          colors={
+            isOnline
+              ? [hostOnlineColors.dark, hostOnlineColors.deep]
+              : [COLORS.white, COLORS.white]
+          }
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[styles.statusCard, isOnline && styles.statusCardOnline]}
+        >
           <View style={styles.statusCopy}>
             <View style={styles.statusHeader}>
               <View
                 style={[
                   styles.statusIndicator,
-                  !isOnline && styles.statusIndicatorOffline,
+                  isOnline
+                    ? styles.statusIndicatorOnline
+                    : styles.statusIndicatorOffline,
                 ]}
               />
-              <Text style={styles.statusTitle}>ACCOUNT STATUS</Text>
+              <Text
+                style={[styles.statusTitle, isOnline && styles.onlineTextMuted]}
+              >
+                ACCOUNT STATUS
+              </Text>
             </View>
 
             <Text
@@ -294,7 +324,12 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
               {isOnline ? 'Online' : 'Offline'}
             </Text>
 
-            <Text style={styles.statusDescription}>
+            <Text
+              style={[
+                styles.statusDescription,
+                isOnline && styles.onlineTextMuted,
+              ]}
+            >
               Your profile is currently{' '}
               <Text style={styles.statusEmphasis}>
                 {isOnline ? 'visible' : 'hidden'}
@@ -303,58 +338,96 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             </Text>
           </View>
 
-          <View style={styles.visibilityIcon}>
+          <View
+            style={[
+              styles.visibilityIcon,
+              isOnline && styles.onlineVisibilityIcon,
+            ]}
+          >
             <Ionicons
               name={isOnline ? 'eye-outline' : 'eye-off-outline'}
               size={34}
-              color={isOnline ? COLORS.teal : COLORS.purple}
+              color={isOnline ? hostOnlineColors.light : COLORS.purple}
             />
           </View>
-        </View>
+        </LinearGradient>
 
         <View style={styles.primaryActionSection}>
-          <Text style={styles.primaryActionLabel}>
+          <Text
+            style={[styles.primaryActionLabel, isOnline && styles.onlineAccent]}
+          >
             {isOnline ? 'YOU ARE AVAILABLE' : 'READY TO RECEIVE CALLS?'}
           </Text>
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={isOnline ? 'Go Offline' : 'Go Online'}
-            activeOpacity={0.86}
-            onPress={isOnline ? goOffline : goOnLine}
-            disabled={goingOnline}
-            style={[
-              styles.onlineButtonTouch,
-              isOnline ? styles.offlineButtonShadow : styles.onlineButtonShadow,
-            ]}
-          >
-            <LinearGradient
-              colors={
-                isOnline ? ['#6B7280', '#4B5563'] : ['#22C55E', '#15803D']
-              }
-              start={{ x: 0.15, y: 0 }}
-              end={{ x: 0.85, y: 1 }}
-              style={[styles.onlineButton, goingOnline && styles.loadingButton]}
+          <View style={styles.actionStage}>
+            {isOnline && (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.actionPulse,
+                  {
+                    opacity: onlinePulse.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [0.85, 0.3],
+                    }),
+                    transform: [
+                      {
+                        scale: onlinePulse.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [1, 1.1],
+                        }),
+                      },
+                    ],
+                  },
+                ]}
+              />
+            )}
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={isOnline ? 'Go Offline' : 'Go Online'}
+              activeOpacity={0.86}
+              onPress={isOnline ? goOffline : goOnLine}
+              disabled={goingOnline}
+              style={[
+                styles.onlineButtonTouch,
+                isOnline
+                  ? styles.offlineButtonShadow
+                  : styles.onlineButtonShadow,
+              ]}
             >
-              {goingOnline ? (
-                <ActivityIndicator size="large" color={COLORS.white} />
-              ) : (
-                <>
-                  <View style={styles.onlineIconCircle}>
-                    <Ionicons
-                      name={isOnline ? 'power-outline' : 'radio-outline'}
-                      size={38}
-                      color={COLORS.white}
-                    />
-                  </View>
-                  <Text style={styles.onlineText}>
-                    {isOnline
-                      ? copy.host.goOffline.toUpperCase()
-                      : copy.host.goOnline.toUpperCase()}
-                  </Text>
-                </>
-              )}
-            </LinearGradient>
-          </TouchableOpacity>
+              <LinearGradient
+                colors={
+                  isOnline
+                    ? [hostOnlineColors.accent, hostOnlineColors.dark]
+                    : ['#22C55E', '#15803D']
+                }
+                start={{ x: 0.15, y: 0 }}
+                end={{ x: 0.85, y: 1 }}
+                style={[
+                  styles.onlineButton,
+                  goingOnline && styles.loadingButton,
+                ]}
+              >
+                {goingOnline ? (
+                  <ActivityIndicator size="large" color={COLORS.white} />
+                ) : (
+                  <>
+                    <View style={styles.onlineIconCircle}>
+                      <Ionicons
+                        name={isOnline ? 'power-outline' : 'radio-outline'}
+                        size={38}
+                        color={COLORS.white}
+                      />
+                    </View>
+                    <Text style={styles.onlineText}>
+                      {isOnline
+                        ? copy.host.goOffline.toUpperCase()
+                        : copy.host.goOnline.toUpperCase()}
+                    </Text>
+                  </>
+                )}
+              </LinearGradient>
+            </TouchableOpacity>
+          </View>
           <Text style={styles.primaryActionHint}>
             {goingOnline
               ? isOnline
@@ -372,10 +445,17 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
           </View>
         )}
 
-        <View style={styles.earningsCard}>
+        <View
+          style={[styles.earningsCard, isOnline && styles.onlineEarningsCard]}
+        >
           <View style={styles.earningsHeader}>
             <View style={styles.earningsCopy}>
-              <Text style={styles.earningsEyebrow}>
+              <Text
+                style={[
+                  styles.earningsEyebrow,
+                  isOnline && styles.onlineAccent,
+                ]}
+              >
                 {hasVerifiedEarnings
                   ? 'VERIFIED EARNINGS'
                   : copy.host.earnings.toUpperCase()}
@@ -388,15 +468,22 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
               </Text>
               <Text style={styles.earningsAvailable}>
                 {hasVerifiedEarnings
-                  ? `₹${formatEarnings(availableEarnings)} available to withdraw`
+                  ? `₹${formatEarnings(
+                      availableEarnings,
+                    )} available to withdraw`
                   : `₹${formatEarnings(recordedBalance)} recorded balance`}
               </Text>
             </View>
-            <View style={styles.earningsIcon}>
+            <View
+              style={[
+                styles.earningsIcon,
+                isOnline && styles.onlineEarningsIcon,
+              ]}
+            >
               <Ionicons
                 name="wallet-outline"
                 size={30}
-                color={COLORS.tealDark}
+                color={isOnline ? hostOnlineColors.dark : COLORS.tealDark}
               />
             </View>
           </View>
@@ -420,6 +507,7 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             onPress={requestWithdrawal}
             style={[
               styles.withdrawButton,
+              isOnline && styles.onlineWithdrawButton,
               !canWithdraw && styles.withdrawButtonDisabled,
             ]}
           >
@@ -428,7 +516,9 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             ) : (
               <Text style={styles.withdrawButtonText}>
                 {pendingWithdrawal?.id
-                  ? `Withdrawal pending · ₹${formatEarnings(pendingWithdrawal.amount)}`
+                  ? `Withdrawal pending · ₹${formatEarnings(
+                      pendingWithdrawal.amount,
+                    )}`
                   : 'Request withdrawal'}
               </Text>
             )}
@@ -438,7 +528,8 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
             availableEarnings > 0 &&
             availableEarnings < minimumWithdrawalAmount && (
               <Text style={styles.withdrawalMinimum}>
-                Minimum withdrawal is ₹{formatEarnings(minimumWithdrawalAmount)}.
+                Minimum withdrawal is ₹{formatEarnings(minimumWithdrawalAmount)}
+                .
               </Text>
             )}
           {!hasVerifiedEarnings && hasEarlierEarnings && (
@@ -456,6 +547,12 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: COLORS.background,
+  },
+  onlineContainer: {
+    backgroundColor: hostOnlineColors.background,
+  },
+  onlineAccent: {
+    color: hostOnlineColors.dark,
   },
   content: {
     paddingBottom: 120,
@@ -502,6 +599,10 @@ const styles = StyleSheet.create({
     borderColor: COLORS.white,
     backgroundColor: COLORS.tealPale,
   },
+  onlineAvatar: {
+    borderColor: hostOnlineColors.light,
+    backgroundColor: hostOnlineColors.surface,
+  },
   avatarStatus: {
     position: 'absolute',
     right: 1,
@@ -529,7 +630,7 @@ const styles = StyleSheet.create({
     shadowColor: Colors.successStrong,
   },
   offlineButtonShadow: {
-    shadowColor: '#4B5563',
+    shadowColor: hostOnlineColors.dark,
   },
   onlineButton: {
     width: 196,
@@ -547,6 +648,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 22,
     paddingTop: 2,
+  },
+  actionStage: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginVertical: 5,
+  },
+  actionPulse: {
+    position: 'absolute',
+    width: 208,
+    height: 208,
+    borderRadius: 104,
+    borderWidth: 1,
+    borderColor: hostOnlineColors.accent,
+    backgroundColor: hostOnlineColors.light,
   },
   primaryActionLabel: {
     marginBottom: 15,
@@ -575,6 +690,10 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     backgroundColor: COLORS.white,
   },
+  onlineEarningsCard: {
+    backgroundColor: hostOnlineColors.surface,
+    borderColor: hostOnlineColors.border,
+  },
   earningsHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -602,6 +721,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: COLORS.tealPale,
   },
+  onlineEarningsIcon: {
+    backgroundColor: hostOnlineColors.light,
+  },
   withdrawButton: {
     minHeight: 44,
     marginTop: 12,
@@ -609,6 +731,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: COLORS.tealDark,
+  },
+  onlineWithdrawButton: {
+    backgroundColor: hostOnlineColors.dark,
   },
   withdrawButtonDisabled: { opacity: 0.5 },
   withdrawButtonText: { color: COLORS.white, fontSize: 15, fontWeight: '800' },
@@ -653,6 +778,12 @@ const styles = StyleSheet.create({
     shadowRadius: 16,
     elevation: 2,
   },
+  statusCardOnline: {
+    borderColor: hostOnlineColors.dark,
+    shadowColor: hostOnlineColors.dark,
+    shadowOpacity: 0.18,
+    elevation: 4,
+  },
   statusCopy: {
     flex: 1,
     zIndex: 2,
@@ -671,6 +802,9 @@ const styles = StyleSheet.create({
   statusIndicatorOffline: {
     backgroundColor: COLORS.offline,
   },
+  statusIndicatorOnline: {
+    backgroundColor: hostOnlineColors.light,
+  },
   statusTitle: {
     color: COLORS.body,
     fontSize: 11,
@@ -685,7 +819,10 @@ const styles = StyleSheet.create({
     letterSpacing: -0.8,
   },
   statusValueOnline: {
-    color: Colors.successStrong,
+    color: COLORS.white,
+  },
+  onlineTextMuted: {
+    color: hostOnlineColors.light,
   },
   statusDescription: {
     width: '94%',
@@ -705,6 +842,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: COLORS.purplePale,
+  },
+  onlineVisibilityIcon: {
+    backgroundColor: 'rgba(255,255,255,0.12)',
   },
 });
 

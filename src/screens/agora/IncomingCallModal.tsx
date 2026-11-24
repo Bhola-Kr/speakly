@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Animated,
   Easing,
   Image,
   Modal,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
+  useWindowDimensions,
 } from 'react-native';
+import type { ImageSourcePropType } from 'react-native';
 import LinearGradient from 'react-native-linear-gradient';
 import InCallManager from 'react-native-incall-manager';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
@@ -19,37 +22,68 @@ import { copy } from '../../constants/strings';
 
 interface Props {
   visible: boolean;
-  avatar: string;
+  avatar: ImageSourcePropType;
   userName: string;
-  verified?: boolean;
   onAccept: () => void;
   onDecline: () => void;
 }
 
 const IncomingCallModal = ({
   visible,
+  avatar,
   userName,
-  verified = true,
   onAccept,
   onDecline,
 }: Props) => {
   const insets = useSafeAreaInsets();
-  const bottomInsetStyle = useMemo(
-    () => ({ paddingBottom: 34 + insets.bottom }),
-    [insets.bottom],
-  );
-  const slideAnim = useRef(new Animated.Value(500)).current;
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const { height } = useWindowDimensions();
+  const slide = useRef(new Animated.Value(1)).current;
+  const pulse = useRef(new Animated.Value(0)).current;
+  const compact = height < 650;
+  const portraitSize = compact ? 108 : 132;
+  const portraitShape = {
+    width: portraitSize,
+    height: portraitSize,
+    borderRadius: portraitSize / 2,
+  };
+  const avatarSize = portraitSize - 16;
 
   useEffect(() => {
-    if (!visible) {
-      return;
-    }
+    if (!visible) return;
 
     InCallManager.startRingtone('_DEFAULT_', 0, 'default', -1);
-
     return () => InCallManager.stopRingtone();
   }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+
+    slide.setValue(1);
+    pulse.setValue(0);
+
+    const entrance = Animated.timing(slide, {
+      toValue: 0,
+      duration: 280,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    const ringing = Animated.loop(
+      Animated.timing(pulse, {
+        toValue: 1,
+        duration: 1650,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+        isInteraction: false,
+      }),
+    );
+
+    entrance.start();
+    ringing.start();
+    return () => {
+      entrance.stop();
+      ringing.stop();
+    };
+  }, [pulse, slide, visible]);
 
   const handleAccept = () => {
     InCallManager.stopRingtone();
@@ -61,146 +95,167 @@ const IncomingCallModal = ({
     onDecline();
   };
 
-  useEffect(() => {
-    if (visible) {
-      const callAnimation = Animated.parallel([
-        Animated.spring(slideAnim, {
-          toValue: 0,
-          useNativeDriver: true,
-          speed: 14,
-          bounciness: 8,
-        }),
-        Animated.loop(
-          Animated.sequence([
-            Animated.timing(pulseAnim, {
-              toValue: 1.05,
-              duration: 700,
-              easing: Easing.linear,
-              useNativeDriver: true,
-            }),
-            Animated.timing(pulseAnim, {
-              toValue: 1,
-              duration: 700,
-              easing: Easing.linear,
-              useNativeDriver: true,
-            }),
-          ]),
-        ),
-      ]);
-
-      callAnimation.start();
-
-      return () => callAnimation.stop();
-    } else {
-      slideAnim.setValue(500);
-      pulseAnim.setValue(1);
-    }
-  }, [pulseAnim, slideAnim, visible]);
-
-  if (!visible) {
-    return null;
-  }
+  if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="none">
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={handleDecline}
+    >
       <View style={styles.overlay}>
         <Animated.View
+          accessibilityViewIsModal
           style={[
-            styles.container,
-            bottomInsetStyle,
+            styles.sheet,
             {
-              transform: [{ translateY: slideAnim }],
+              maxHeight: height - insets.top - 12,
+              transform: [
+                {
+                  translateY: slide.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0, 64],
+                  }),
+                },
+              ],
             },
           ]}
         >
-          <View style={styles.handle} />
-
-          <Text style={styles.title}>{copy.call.incoming}</Text>
-
-          <Text style={styles.subtitle}>Someone wants to connect with you</Text>
-
-          <Animated.View
-            style={[
-              styles.avatarContainer,
-              {
-                transform: [{ scale: pulseAnim }],
-              },
-            ]}
+          <LinearGradient
+            colors={[Colors.primaryLight, Colors.background, Colors.surface]}
+            locations={[0, 0.56, 1]}
+            style={styles.surface}
           >
-            <LinearGradient
-              colors={Colors.gradient}
-              style={styles.avatarBorder}
+            <ScrollView
+              bounces={false}
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={[
+                styles.content,
+                { paddingBottom: Math.max(insets.bottom, 18) + 8 },
+              ]}
             >
-              <Image
-                resizeMode={'contain'}
-                source={require('../../assets/man.png')}
-                style={styles.avatar}
-              />
-            </LinearGradient>
-          </Animated.View>
-
-          <View style={styles.nameRow}>
-            <Text style={styles.name}>{userName}</Text>
-
-            {verified && (
-              <MaterialCommunityIcons
-                name="check-decagram"
-                size={20}
-                color={Colors.success}
-                style={styles.verifiedIcon}
-              />
-            )}
-          </View>
-
-          {/* <Text style={styles.location}>
-            {age} 
-          </Text> */}
-
-          <View style={styles.noticeBox}>
-            <MaterialCommunityIcons
-              name="shield-check"
-              size={22}
-              color={Colors.success}
-            />
-
-            <Text style={styles.noticeText}>
-              Stay safe. Never share personal or financial information during
-              calls.
-            </Text>
-          </View>
-
-          <View style={styles.callButtonContainer}>
-            <TouchableOpacity
-              activeOpacity={0.9}
-              style={styles.declineButton}
-              onPress={handleDecline}
-            >
-              <MaterialCommunityIcons
-                name="phone-hangup"
-                size={34}
-                color={Colors.white}
-              />
-            </TouchableOpacity>
-
-            <TouchableOpacity activeOpacity={0.9} onPress={handleAccept}>
-              <LinearGradient
-                colors={['#2563EB', '#1D4ED8']}
-                style={styles.acceptButton}
-              >
+              <View style={styles.callStatus}>
                 <MaterialCommunityIcons
-                  name="phone"
-                  size={34}
-                  color={Colors.white}
+                  name="phone-in-talk-outline"
+                  size={15}
+                  color={Colors.primaryPressed}
                 />
-              </LinearGradient>
-            </TouchableOpacity>
-          </View>
+                <Text style={styles.statusText}>{copy.call.incoming}</Text>
+              </View>
 
-          <View style={styles.buttonLabelRow}>
-            <Text style={styles.buttonLabel}>{copy.common.decline}</Text>
+              <View style={[styles.portrait, portraitShape]}>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.ring,
+                    portraitShape,
+                    {
+                      opacity: pulse.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.64, 0],
+                      }),
+                      transform: [
+                        {
+                          scale: pulse.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [1, 1.25],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
+                />
+                <LinearGradient
+                  colors={[Colors.secondary, Colors.primaryPressed]}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 1 }}
+                  style={[styles.avatarFrame, portraitShape]}
+                >
+                  <View
+                    style={[
+                      styles.avatarFrameInner,
+                      { borderRadius: (avatarSize + 6) / 2 },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.avatarMask,
+                        { borderRadius: avatarSize / 2 },
+                      ]}
+                    >
+                      <Image
+                        source={avatar}
+                        style={{ width: avatarSize, height: avatarSize }}
+                        resizeMode="cover"
+                      />
+                    </View>
+                  </View>
+                </LinearGradient>
+              </View>
 
-            <Text style={styles.buttonLabel}>{copy.common.accept}</Text>
-          </View>
+              <Text
+                accessibilityRole="header"
+                numberOfLines={2}
+                style={styles.name}
+              >
+                {userName}
+              </Text>
+
+              <View style={styles.actions}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  activeOpacity={0.82}
+                  onPress={handleDecline}
+                  style={styles.button}
+                >
+                  <View style={[styles.buttonContent, styles.decline]}>
+                    <MaterialCommunityIcons
+                      name="phone-hangup"
+                      size={22}
+                      color={Colors.danger}
+                    />
+                    <Text style={[styles.buttonLabel, styles.declineLabel]}>
+                      {copy.common.decline}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  activeOpacity={0.82}
+                  onPress={handleAccept}
+                  style={styles.button}
+                >
+                  <LinearGradient
+                    colors={Colors.buttonGradient}
+                    start={{ x: 0, y: 0 }}
+                    end={{ x: 1, y: 1 }}
+                    style={styles.buttonContent}
+                  >
+                    <MaterialCommunityIcons
+                      name="phone"
+                      size={22}
+                      color={Colors.white}
+                    />
+                    <Text style={styles.buttonLabel}>{copy.common.accept}</Text>
+                  </LinearGradient>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.notice}>
+                <MaterialCommunityIcons
+                  name="shield-check-outline"
+                  size={17}
+                  color={Colors.primaryPressed}
+                />
+                <Text style={styles.noticeText}>
+                  Stay safe. Never share personal or financial information
+                  during calls.
+                </Text>
+              </View>
+            </ScrollView>
+          </LinearGradient>
         </Animated.View>
       </View>
     </Modal>
@@ -211,172 +266,126 @@ const styles = StyleSheet.create({
   overlay: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: Colors.overlayBlack45,
+    alignItems: 'center',
+    backgroundColor: Colors.overlay,
   },
-
-  container: {
-    backgroundColor: Colors.white,
+  sheet: {
+    width: '100%',
+    maxWidth: 480,
     borderTopLeftRadius: 32,
     borderTopRightRadius: 32,
-    paddingHorizontal: 24,
-    paddingTop: 18,
-    borderWidth: 1,
-    borderBottomWidth: 0,
-    borderColor: Colors.border,
+    backgroundColor: Colors.background,
     ...UI.shadow.modal,
   },
-
-  handle: {
-    width: 60,
-    height: 5,
-    borderRadius: 10,
-    backgroundColor: Colors.border,
-    alignSelf: 'center',
-    marginBottom: 20,
-  },
-
-  title: {
-    fontSize: UI.typography.screenTitle,
-    lineHeight: 34,
-    fontWeight: '800',
-    color: Colors.text,
-    textAlign: 'center',
-  },
-
-  subtitle: {
-    marginTop: 8,
-    textAlign: 'center',
-    color: Colors.subText,
-    fontSize: 15,
-    lineHeight: 21,
-  },
-
-  avatarContainer: {
-    marginTop: 30,
-    alignSelf: 'center',
-  },
-
-  avatarBorder: {
-    width: 140,
-    height: 140,
-    borderRadius: 70,
-  },
-
-  avatar: {
-    width: 140,
-    height: 140,
-    flex: 1,
-    borderRadius: 66,
-    backgroundColor: Colors.surface,
-  },
-
-  nameRow: {
-    marginTop: 22,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-
-  name: {
-    fontSize: 24,
-    fontWeight: '700',
-    color: Colors.text,
-  },
-
-  verifiedIcon: {
-    marginLeft: 6,
-  },
-
-  location: {
-    marginTop: 8,
-    textAlign: 'center',
-    fontSize: 16,
-    color: Colors.subText,
-  },
-
-  noticeBox: {
-    marginTop: 24,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.surface,
-    padding: 16,
-    borderRadius: 18,
+  surface: {
+    flexShrink: 1,
+    borderTopLeftRadius: 32,
+    borderTopRightRadius: 32,
     borderWidth: 1,
     borderColor: Colors.border,
-  },
-
-  noticeText: {
-    flex: 1,
-    marginLeft: 12,
-    color: Colors.subText,
-    fontSize: 14,
-    lineHeight: 20,
-  },
-
-  optionCard: {
-    marginTop: 24,
-    backgroundColor: Colors.surface,
-    borderRadius: 18,
+    borderBottomWidth: 0,
     overflow: 'hidden',
   },
-
-  optionRow: {
-    height: 56,
-    paddingHorizontal: 18,
+  content: {
+    alignItems: 'center',
+    paddingHorizontal: UI.spacing.xl,
+    paddingTop: UI.spacing.xl,
+  },
+  callStatus: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 7,
+    backgroundColor: Colors.overlayWhite90,
+    borderRadius: 20,
+    paddingHorizontal: UI.spacing.md,
+    paddingVertical: UI.spacing.sm,
   },
-
-  optionText: {
-    marginLeft: 14,
-    fontSize: 16,
-    color: Colors.text,
-    fontWeight: '600',
+  statusText: {
+    flexShrink: 1,
+    color: Colors.primaryPressed,
+    fontSize: UI.typography.secondary,
+    fontWeight: '700',
   },
-
-  divider: {
-    height: 1,
-    backgroundColor: Colors.border,
+  portrait: {
+    marginTop: 28,
+    marginBottom: 18,
   },
-
-  callButtonContainer: {
-    marginTop: 32,
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
+  ring: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    borderWidth: 2,
+    borderColor: Colors.secondary,
+  },
+  avatarFrame: {
     alignItems: 'center',
-  },
-
-  declineButton: {
-    width: 84,
-    height: 84,
-    borderRadius: 42,
-    backgroundColor: Colors.danger,
     justifyContent: 'center',
-    alignItems: 'center',
-    elevation: 4,
+    ...UI.shadow.card,
   },
-
-  acceptButton: {
-    width: 84,
-    height: 84,
-    borderRadius: 42,
-    justifyContent: 'center',
-    alignItems: 'center',
-    elevation: 4,
+  avatarFrameInner: {
+    padding: 3,
+    backgroundColor: Colors.white,
   },
-
-  buttonLabelRow: {
-    marginTop: 14,
-    flexDirection: 'row',
-    justifyContent: 'space-evenly',
+  avatarMask: {
+    overflow: 'hidden',
+    backgroundColor: Colors.primaryLight,
   },
-
-  buttonLabel: {
-    width: 84,
+  name: {
+    width: '100%',
+    color: Colors.textPrimary,
+    fontSize: 30,
+    fontWeight: '800',
     textAlign: 'center',
-    color: Colors.subText,
-    fontWeight: '600',
-    fontSize: 15,
+  },
+  actions: {
+    flexDirection: 'row',
+    gap: UI.spacing.md,
+    width: '100%',
+    marginTop: UI.spacing.xl,
+  },
+  button: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: UI.radius.button,
+    overflow: 'hidden',
+  },
+  buttonContent: {
+    flex: 1,
+    minHeight: 54,
+    flexDirection: 'row',
+    gap: UI.spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: UI.spacing.md,
+  },
+  decline: {
+    backgroundColor: Colors.errorStrongSurface,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: UI.radius.button,
+  },
+  buttonLabel: {
+    flexShrink: 1,
+    color: Colors.white,
+    fontSize: UI.typography.body,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  declineLabel: {
+    color: Colors.danger,
+  },
+  notice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: UI.spacing.sm,
+    marginTop: UI.spacing.lg,
+    paddingHorizontal: UI.spacing.sm,
+  },
+  noticeText: {
+    flexShrink: 1,
+    color: Colors.textSecondary,
+    fontSize: UI.typography.caption,
+    lineHeight: 17,
   },
 });
 

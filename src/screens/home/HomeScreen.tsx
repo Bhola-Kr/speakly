@@ -124,7 +124,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
               text: 'Recharge ₹10',
               onPress: () =>
                 navigation.navigate('Wallet', {
-                  preferredAmount: 10,
+                  preferredAmount: 50,
                   autoCheckout: true,
                   followUpIntent,
                 }),
@@ -133,7 +133,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
               text: 'Choose another amount',
               onPress: () =>
                 navigation.navigate('Wallet', {
-                  preferredAmount: 20,
+                  preferredAmount: 50,
                   followUpIntent,
                 }),
             },

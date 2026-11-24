@@ -6,7 +6,6 @@ import {
   Image,
   TouchableOpacity,
   Animated,
-  Easing,
   StyleSheet,
   Alert,
   AppState,
@@ -28,16 +27,14 @@ import RoomService, { Room } from '../../firebase/RoomService';
 import authData from '../../firebase/authData';
 import Colors from '../../constants/colors';
 import { copy } from '../../constants/strings';
-
-const AVATAR = 'https://i.pravatar.cc/400?img=47';
+import HostOnlineBackdrop, {
+  hostOnlineColors,
+  useHostOnlinePulse,
+} from '../../components/HostOnlineBackdrop';
 
 const COLORS = {
   background: Colors.background,
   navy: Colors.textPrimary,
-  teal: Colors.primary,
-  tealDark: Colors.primaryPressed,
-  mint: Colors.accentLight,
-  mintSoft: Colors.primaryLight,
   body: Colors.textSecondary,
   white: Colors.surface,
 };
@@ -52,7 +49,8 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
   const compactLayout = height < 700;
   const [incomingRoom, setIncomingRoom] = useState<Room | null>(null);
   const isFocused = useIsFocused();
-  const pulse = useRef(new Animated.Value(0)).current;
+  const isOnline = user?.profile?.status === 'online';
+  const pulse = useHostOnlinePulse(isOnline && isFocused);
   const isJoiningCall = useRef(false);
   const myUid = authData.getCurrentUser()?.uid || 'unknown';
 
@@ -110,26 +108,6 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
   }, [isFocused, myUid]);
 
   useEffect(() => {
-    const pulseAnimation = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {
-          toValue: 1,
-          duration: 1200,
-          easing: Easing.linear,
-          useNativeDriver: true,
-        }),
-
-        Animated.timing(pulse, {
-          toValue: 0,
-          duration: 1200,
-          easing: Easing.linear,
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-
-    pulseAnimation.start();
-
     const timerInterval = setInterval(() => {
       seconds.current++;
 
@@ -144,11 +122,8 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
       );
     }, 1000);
 
-    return () => {
-      pulseAnimation.stop();
-      clearInterval(timerInterval);
-    };
-  }, [pulse]);
+    return () => clearInterval(timerInterval);
+  }, []);
 
   const avatarScale = pulse.interpolate({
     inputRange: [0, 1],
@@ -176,6 +151,7 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
       gender: 'female',
       userName: incomingRoom?.male?.name,
       avatarId: incomingRoom?.male?.avatarId,
+      maleGender: incomingRoom?.male?.gender,
       maleUid: incomingRoom?.male?.uid,
       femaleUid: myUid,
       callRatePerMinute: incomingRoom?.callRatePerMinute,
@@ -237,20 +213,17 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
   return (
     <>
       <SafeAreaView
-        style={styles.container}
+        style={[styles.container, isOnline && styles.onlineContainer]}
         edges={['top', 'left', 'right', 'bottom']}
       >
         <StatusBar
-          backgroundColor={COLORS.background}
+          backgroundColor={
+            isOnline ? hostOnlineColors.background : COLORS.background
+          }
           barStyle="dark-content"
         />
 
-        <View pointerEvents="none" style={styles.backgroundArt}>
-          <View style={styles.backgroundBlobTop} />
-          <View style={styles.backgroundBlobLeft} />
-          <View style={styles.backgroundBlobRight} />
-          <View style={styles.backgroundBlobBottom} />
-        </View>
+        {isOnline && <HostOnlineBackdrop pulse={pulse} />}
 
         <ScrollView
           bounces={false}
@@ -287,7 +260,7 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
             <View style={styles.avatarHalo} />
             <Animated.View style={{ transform: [{ scale: avatarScale }] }}>
               <LinearGradient
-                colors={Colors.buttonGradient}
+                colors={[hostOnlineColors.accent, hostOnlineColors.dark]}
                 style={styles.avatarBorder}
               >
                 <View style={styles.avatarInnerBorder}>
@@ -353,9 +326,8 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
         visible={showIncoming && isFocused}
         onAccept={acceptCall}
         onDecline={declineCall}
-        userName={incomingRoom?.male?.name || 'N/A'}
-        verified={false}
-        avatar={AVATAR}
+        userName={incomingRoom?.male?.name || 'Caller'}
+        avatar={getUserAvatar({ profile: incomingRoom?.male })}
       />
     </>
   );
@@ -366,53 +338,8 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.background,
   },
-  backgroundArt: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    overflow: 'hidden',
-  },
-  backgroundBlobTop: {
-    position: 'absolute',
-    width: 330,
-    height: 230,
-    top: -125,
-    right: -92,
-    borderRadius: 160,
-    backgroundColor: 'rgba(252,229,235,0.72)',
-    transform: [{ rotate: '17deg' }],
-  },
-  backgroundBlobLeft: {
-    position: 'absolute',
-    width: 320,
-    height: 420,
-    top: 110,
-    left: -210,
-    borderRadius: 180,
-    backgroundColor: 'rgba(255,229,237,0.60)',
-    transform: [{ rotate: '-18deg' }],
-  },
-  backgroundBlobRight: {
-    position: 'absolute',
-    width: 300,
-    height: 420,
-    top: 245,
-    right: -220,
-    borderRadius: 170,
-    backgroundColor: 'rgba(252,229,235,0.52)',
-    transform: [{ rotate: '16deg' }],
-  },
-  backgroundBlobBottom: {
-    position: 'absolute',
-    width: 340,
-    height: 310,
-    bottom: -170,
-    left: -140,
-    borderRadius: 180,
-    backgroundColor: 'rgba(255,240,242,0.70)',
-    transform: [{ rotate: '28deg' }],
+  onlineContainer: {
+    backgroundColor: hostOnlineColors.background,
   },
   content: {
     flexGrow: 1,
@@ -453,7 +380,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
     backgroundColor: 'rgba(255,255,255,0.76)',
-    shadowColor: COLORS.tealDark,
+    shadowColor: hostOnlineColors.dark,
     shadowOpacity: 0.08,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 5 },
@@ -464,14 +391,14 @@ const styles = StyleSheet.create({
     width: 10,
     height: 10,
     borderRadius: 5,
-    backgroundColor: COLORS.teal,
+    backgroundColor: hostOnlineColors.accent,
     marginRight: 10,
   },
 
   onlineText: {
     fontSize: 15,
     fontWeight: '800',
-    color: COLORS.tealDark,
+    color: hostOnlineColors.dark,
   },
 
   avatarStage: {
@@ -487,7 +414,7 @@ const styles = StyleSheet.create({
     width: 220,
     height: 220,
     borderRadius: 110,
-    backgroundColor: 'rgba(233,75,112,0.22)',
+    backgroundColor: hostOnlineColors.light,
   },
   avatarHalo: {
     position: 'absolute',
@@ -495,7 +422,7 @@ const styles = StyleSheet.create({
     height: 202,
     borderRadius: 101,
     borderWidth: 13,
-    borderColor: 'rgba(201,31,70,0.16)',
+    borderColor: hostOnlineColors.border,
   },
   avatarBorder: {
     width: 185,
@@ -516,7 +443,7 @@ const styles = StyleSheet.create({
     width: 165,
     height: 165,
     borderRadius: 83,
-    backgroundColor: COLORS.mintSoft,
+    backgroundColor: hostOnlineColors.light,
   },
   availabilityCard: {
     alignSelf: 'center',
@@ -524,11 +451,11 @@ const styles = StyleSheet.create({
     height: 177,
     borderRadius: 28,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.95)',
+    borderColor: hostOnlineColors.border,
     alignItems: 'center',
     paddingTop: 76,
     backgroundColor: 'rgba(255,255,255,0.78)',
-    shadowColor: COLORS.tealDark,
+    shadowColor: hostOnlineColors.dark,
     shadowOffset: { width: 0, height: 10 },
     shadowOpacity: 0.06,
     shadowRadius: 22,
@@ -546,9 +473,9 @@ const styles = StyleSheet.create({
     borderRadius: 30,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(252,229,235,0.86)',
+    backgroundColor: hostOnlineColors.light,
     borderWidth: 5,
-    borderColor: 'rgba(255,240,242,0.92)',
+    borderColor: hostOnlineColors.surface,
   },
   audioIcon: {
     width: 44,
@@ -557,13 +484,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,245,246,0.96)',
+    backgroundColor: hostOnlineColors.surface,
   },
   audioBar: {
     width: 3,
     marginHorizontal: 2,
     borderRadius: 2,
-    backgroundColor: COLORS.teal,
+    backgroundColor: hostOnlineColors.accent,
   },
   availableTitle: {
     color: COLORS.navy,
@@ -586,17 +513,17 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(252,229,235,0.90)',
+    backgroundColor: hostOnlineColors.light,
   },
   listeningDot: {
     width: 10,
     height: 10,
     marginRight: 12,
     borderRadius: 5,
-    backgroundColor: Colors.primary,
+    backgroundColor: hostOnlineColors.accent,
   },
   listeningText: {
-    color: COLORS.tealDark,
+    color: hostOnlineColors.dark,
     fontSize: 15,
     fontWeight: '800',
   },

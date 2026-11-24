@@ -1,8 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   View,
   Text,
   Modal,
+  AppState,
+  ScrollView,
   TouchableOpacity,
   PermissionsAndroid,
   Platform,
@@ -23,8 +31,6 @@ import {
   ClientRoleType,
   ConnectionStateType,
   UserOfflineReasonType,
-  LocalAudioStreamReason,
-  LocalAudioStreamState,
   RemoteAudioState,
 } from 'react-native-agora';
 
@@ -78,6 +84,69 @@ const LOW_BALANCE_MINUTES = 3;
 const BILLING_INTERVAL_MS = 60 * 1000;
 const LEGACY_AGORA_APP_ID = '7987e176f76542f4b8998d6e8e88f5db';
 
+const formatCallTime = (seconds: number) =>
+  (seconds >= 3600
+    ? [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    : [Math.floor(seconds / 60), seconds % 60]
+  )
+    .map(value => String(value).padStart(2, '0'))
+    .join(':');
+
+const CallDuration = React.memo(function CallDuration({
+  startedAt,
+  visible,
+  compact,
+}: {
+  startedAt: number;
+  visible: boolean;
+  compact: boolean;
+}) {
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!startedAt || !visible) return;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    const sync = () => {
+      clearTimeout(timeout);
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      setElapsedSeconds(previous =>
+        Math.max(previous, Math.floor(elapsedMs / 1000)),
+      );
+      timeout = setTimeout(sync, 1000 - (elapsedMs % 1000));
+    };
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') sync();
+      else clearTimeout(timeout);
+    });
+    sync();
+
+    return () => {
+      clearTimeout(timeout);
+      subscription.remove();
+    };
+  }, [startedAt, visible]);
+
+  return (
+    <>
+      <Text
+        style={[
+          styles.callDurationLabel,
+          styles.callDurationLabelCaller,
+          compact && styles.callDurationLabelCompact,
+        ]}
+      >
+        Call duration
+      </Text>
+      <Text
+        style={[styles.timer, styles.timerCaller, compact && styles.timerCompact]}
+      >
+        {startedAt ? formatCallTime(elapsedSeconds) : '--:--'}
+      </Text>
+    </>
+  );
+});
+
 const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const { user } = useUser();
   const signupOfferClaimedAt = user?.offers?.signupOffer?.claimedAt;
@@ -87,9 +156,11 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   }, [signupOfferClaimedAt]);
   const { height: screenHeight, width: screenWidth } = useWindowDimensions();
   const compactLayout = screenHeight < 700 || screenWidth < 360;
+  const speakerRef = useRef(true);
 
   useEffect(() => {
     InCallManager.start({ media: 'audio', auto: true });
+    InCallManager.setForceSpeakerphoneOn(speakerRef.current);
 
     return () => {
       InCallManager.stop();
@@ -147,25 +218,23 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
   const engine = useRef<IRtcEngine | null>(null);
 
-  const timerRef = useRef<(() => void) | null>(null);
   const billingTimerRef = useRef<(() => void) | null>(null);
   const billingStartingRef = useRef(false);
-  const billingChargeInProgressRef = useRef(false);
   const peerRecoveryRef = useRef<(() => void) | null>(null);
   const callEndedRef = useRef(false);
   const callStartedTrackedRef = useRef(false);
   const countdownAlertedRef = useRef(false);
   const freeCallEndsAtRef = useRef(0);
   const connectedRef = useRef(false);
+  const roomReadyRef = useRef(false);
   const remoteAudioReadyRef = useRef(false);
   const callConnectedAtRef = useRef(0);
   const callEndTrackedRef = useRef(false);
   const freeTrialTrackedRef = useRef(false);
   const minuteChargedRef = useRef(false);
 
-  const seconds = useRef(0);
-
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [durationStartedAt, setDurationStartedAt] = useState(0);
+  const [roomStartedAt, setRoomStartedAt] = useState(0);
 
   const [status, setStatus] = useState<string>(copy.call.connecting);
 
@@ -175,7 +244,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
   const [muted, setMuted] = useState(false);
 
-  const [speaker, setSpeaker] = useState(false);
+  const [speaker, setSpeaker] = useState(speakerRef.current);
 
   const [safetyActionLoading, setSafetyActionLoading] = useState(false);
 
@@ -204,7 +273,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
   useEffect(() => {
     if (
-      !connected ||
+      !roomStartedAt ||
       gender !== 'male' ||
       !user?.uid ||
       !signupOfferClaimedAt ||
@@ -214,22 +283,15 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     let cancelled = false;
     let stopListeningForOffer: (() => void) | undefined;
     const configureFirstFreeCall = async () => {
-      const [historySnapshot, roomSnapshot] = await Promise.all([
-        database().ref(`callHistory/${user.uid}`).once('value'),
-        database().ref(`rooms/${femaleUid}`).once('value'),
-      ]);
+      const historySnapshot = await database()
+        .ref(`callHistory/${user.uid}`)
+        .once('value');
       if (cancelled) return;
       const history = historySnapshot.val() || {};
       const hasCompletedCall = Object.values(history).some(
         (item: any) => item?.status === 'Completed',
       );
       if (hasCompletedCall) return;
-      const room = roomSnapshot.val();
-      const roomStartedAt = Number(room?.callStartedAt);
-      const startedAt =
-        Number.isFinite(roomStartedAt) && roomStartedAt > 0
-          ? roomStartedAt
-          : Date.now();
       const creditedAmount = Number(user?.offers?.signupOffer?.amount);
 
       stopListeningForOffer = listenSignupOffer(config => {
@@ -241,7 +303,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           return;
         }
 
-        const endsAt = startedAt + config.freeMinutes * BILLING_INTERVAL_MS;
+        const endsAt = roomStartedAt + config.freeMinutes * BILLING_INTERVAL_MS;
         setFreeCallMinutes(config.freeMinutes);
         setFreeCallAmount(
           Number.isFinite(creditedAmount) && creditedAmount > 0
@@ -268,7 +330,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       stopListeningForOffer?.();
     };
   }, [
-    connected,
+    roomStartedAt,
     femaleUid,
     gender,
     user?.offers?.signupOffer?.amount,
@@ -330,46 +392,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     return granted === PermissionsAndroid.RESULTS.GRANTED;
   }, []);
 
-  const startTimer = useCallback((startedAt = Date.now()) => {
-    if (timerRef.current) {
-      return;
-    }
-
-    seconds.current = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-    setElapsedSeconds(seconds.current);
-    timerRef.current = setCallInterval(() => {
-      seconds.current = Math.floor((Date.now() - startedAt) / 1000);
-      setElapsedSeconds(seconds.current);
-    }, 1000);
-  }, []);
-
-  const stopTimer = useCallback(() => {
-    if (timerRef.current) {
-      timerRef.current();
-      timerRef.current = null;
-    }
-
-    seconds.current = 0;
-    setElapsedSeconds(0);
-  }, []);
-
-  const formatCallTime = (totalSeconds: number) => {
-    const safeSeconds = Math.max(0, Math.floor(totalSeconds));
-    const hours = Math.floor(safeSeconds / 3600);
-    const minutes = Math.floor((safeSeconds % 3600) / 60);
-    const secs = safeSeconds % 60;
-
-    return hours > 0
-      ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(
-          2,
-          '0',
-        )}:${String(secs).padStart(2, '0')}`
-      : `${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  };
-
-  const displayedCallTime = elapsedSeconds;
-  const callTimerReady = connected;
-
   const stopBilling = useCallback(() => {
     if (billingTimerRef.current) {
       billingTimerRef.current();
@@ -420,7 +442,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       peerRecoveryRef.current?.();
       peerRecoveryRef.current = null;
       pauseBilling();
-      stopTimer();
 
       const rtcEngine = engine.current;
       engine.current = null;
@@ -479,13 +500,12 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       isLegacyCall,
       onFinished,
       pauseBilling,
-      stopTimer,
       tamilName,
     ],
   );
 
   useEffect(() => {
-    if (!freeCallEndsAt || !connected) return;
+    if (!freeCallEndsAt) return;
     let endingTimer: ReturnType<typeof setTimeout> | undefined;
 
     const updateCountdown = () => {
@@ -495,7 +515,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       );
       setFreeCallSecondsRemaining(remaining);
 
-      if (remaining === 0 && !callEndedRef.current) {
+      if (remaining === 0 && !endingTimer && !callEndedRef.current) {
         setStatus('Free minutes ended');
         endingTimer = setTimeout(
           () => finishCall(true, 'free_call_expired'),
@@ -510,7 +530,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       tick();
       if (endingTimer) clearTimeout(endingTimer);
     };
-  }, [connected, finishCall, freeCallEndsAt]);
+  }, [finishCall, freeCallEndsAt]);
 
   const finishCallFromRemote = useCallback(
     (updateRoom: boolean, message: string) => {
@@ -536,8 +556,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   }, [finishCall]);
 
   const chargeNextMinute = useCallback(async () => {
-    billingChargeInProgressRef.current = true;
-
     try {
       const charged = await RoomService.chargeCallMinute(
         femaleUid,
@@ -550,8 +568,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       console.warn('Unable to charge call:', error);
       await finishCall(true);
       return false;
-    } finally {
-      billingChargeInProgressRef.current = false;
     }
   }, [callId, femaleUid, finishCall, isLegacyCall]);
 
@@ -560,7 +576,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       gender !== 'male' ||
       callEndedRef.current ||
       !connectedRef.current ||
-      !callConnectedAtRef.current ||
+      !roomReadyRef.current ||
       !remoteAudioReadyRef.current ||
       billingTimerRef.current ||
       billingStartingRef.current
@@ -573,7 +589,12 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     try {
       const firstMinuteCharged = await chargeNextMinute();
 
-      if (callEndedRef.current) {
+      if (
+        callEndedRef.current ||
+        !connectedRef.current ||
+        !roomReadyRef.current ||
+        !remoteAudioReadyRef.current
+      ) {
         return;
       }
 
@@ -587,6 +608,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         if (
           callEndedRef.current ||
           !connectedRef.current ||
+          !roomReadyRef.current ||
           peerRecoveryRef.current ||
           (freeCallEndsAtRef.current > 0 &&
             Date.now() >= freeCallEndsAtRef.current)
@@ -597,34 +619,32 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         if (!nextMinuteCharged) {
           await endForInsufficientBalance();
         }
-      }, 60 * 1000);
+      }, BILLING_INTERVAL_MS);
     } finally {
       billingStartingRef.current = false;
     }
   }, [chargeNextMinute, endForInsufficientBalance, gender]);
 
   const initializeAgora = useCallback(async (isCancelled: () => boolean) => {
-    const permission = await requestPermission();
-
-    if (isCancelled() || callEndedRef.current) {
-      return;
-    }
-
-    if (!permission) {
-      Alert.alert('Permission', 'Microphone permission required.');
-      await finishCall();
-      return;
-    }
-
     if (!callId || (!isLegacyCall && channelName !== `verified_${callId}`)) {
       Alert.alert('Call Error', 'Unable to initialize the call.');
       await finishCall();
       return;
     }
-    const credentials = isLegacyCall
-      ? { appId: legacyAppId, channelName, uid, token: legacyToken }
-      : await Api.getVerifiedCallToken(callId);
+
+    const [permission, credentials] = await Promise.all([
+      requestPermission(),
+      isLegacyCall
+        ? { appId: legacyAppId, channelName, uid, token: legacyToken }
+        : Api.getVerifiedCallToken(callId),
+      waitForAgoraTeardown(),
+    ]);
     if (isCancelled() || callEndedRef.current) return;
+    if (!permission) {
+      Alert.alert('Permission', 'Microphone permission required.');
+      await finishCall();
+      return;
+    }
     if (
       credentials.channelName !== channelName ||
       !credentials.token ||
@@ -637,9 +657,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       await finishCall();
       return;
     }
-
-    await waitForAgoraTeardown();
-    if (isCancelled() || callEndedRef.current) return;
 
     try {
       await startCallRuntime();
@@ -666,140 +683,153 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
     rtcEngine.enableAudio();
 
-    rtcEngine.setEnableSpeakerphone(false);
+    rtcEngine.setDefaultAudioRouteToSpeakerphone(speakerRef.current);
 
-    rtcEngine.registerEventHandler({
-      onJoinChannelSuccess: () => {
-        setStatus(copy.call.connecting);
-      },
+    const isCurrent = () =>
+      !isCancelled() && !callEndedRef.current && engine.current === rtcEngine;
+    let peerPresent = false;
+    let transportInterrupted = false;
+    let roomActivationPending = false;
 
-      onUserJoined: async (_connection, joinedUid) => {
-        if (callEndedRef.current || joinedUid !== remoteUid) {
-          return;
-        }
+    const activateRoom = async () => {
+      if (roomReadyRef.current || roomActivationPending) return;
+      roomActivationPending = true;
+      const startedAt = await RoomService.callConnected(femaleUid, callId).catch(
+        error => {
+          console.warn('Unable to verify the active call:', error);
+          return null;
+        },
+      );
+      roomActivationPending = false;
+      if (!isCurrent() || !connectedRef.current) return;
+      if (startedAt === null) {
+        await finishCall(false);
+        return;
+      }
+      roomReadyRef.current = true;
+      setRoomStartedAt(current => current || startedAt);
+
+      const participantUid =
+        gender === 'male' ? auth().currentUser?.uid : femaleUid;
+      if (participantUid) {
+        RoomService.startCallPresence(callId, participantUid)
+          .then(() => {
+            if (callEndedRef.current) {
+              return RoomService.stopCallPresence(callId, participantUid);
+            }
+          })
+          .catch(error => console.warn('Unable to update call presence:', error));
+      }
+      if (isCaller && !callStartedTrackedRef.current) {
+        callStartedTrackedRef.current = true;
+        trackCallStarted('caller', callRatePerMinute);
+      }
+      await startBilling();
+    };
+
+    const updatePeerConnection = () => {
+      if (!isCurrent() || transportInterrupted || !peerPresent) return;
+      if (!connectedRef.current) {
         peerRecoveryRef.current?.();
         peerRecoveryRef.current = null;
         connectedRef.current = true;
-        const callStartedAt = await RoomService.callConnected(femaleUid, callId)
-          .catch(error => {
-            console.warn('Unable to verify the active call:', error);
-            return null;
-          });
-        if (callEndedRef.current || !connectedRef.current) return;
-        if (callStartedAt === null) {
-          finishCall(false);
-          return;
-        }
         setConnected(true);
+        setStatus(copy.call.connected);
         if (!callConnectedAtRef.current) {
-          callConnectedAtRef.current = Date.now();
+          const now = Date.now();
+          callConnectedAtRef.current = now;
+          setDurationStartedAt(now);
           trackCallConnected(isCaller ? 'caller' : 'expert', callRatePerMinute);
         } else {
           trackCallLifecycle('CallReconnected', {
             role: isCaller ? 'caller' : 'expert',
-            ...(callId ? { call_id: callId } : {}),
+            call_id: callId,
           });
         }
+      }
+      if (roomReadyRef.current) void startBilling();
+      else void activateRoom();
+    };
 
-        setStatus(copy.call.connected);
+    const markConnectionInterrupted = () => {
+      roomReadyRef.current = false;
+      if (!callConnectedAtRef.current) return;
 
-        const participantUid =
-          gender === 'male' ? auth().currentUser?.uid : femaleUid;
-        if (callId && participantUid) {
-          await RoomService.startCallPresence(callId, participantUid).catch(
-            error => console.warn('Unable to mark call presence:', error),
-          );
-        }
+      if (connectedRef.current) {
+        connectedRef.current = false;
+        setConnected(false);
+        pauseBilling();
+        setStatus(copy.call.reconnecting);
+        trackCallLifecycle('CallConnectionLost', {
+          role: isCaller ? 'caller' : 'expert',
+          call_id: callId,
+        });
+      }
+      if (!peerRecoveryRef.current) {
+        peerRecoveryRef.current = setCallInterval(async () => {
+          peerRecoveryRef.current?.();
+          peerRecoveryRef.current = null;
+          await finishCall();
+        }, 120000);
+      }
+    };
 
-        if (callEndedRef.current) {
-          if (callId && participantUid) {
-            RoomService.stopCallPresence(callId, participantUid).catch(error =>
-              console.warn('Unable to clear call presence:', error),
-            );
-          }
-          return;
-        }
-        startTimer(callStartedAt);
-        if (isCaller && !callStartedTrackedRef.current) {
-          callStartedTrackedRef.current = true;
-          trackCallStarted('caller', callRatePerMinute);
-        }
-        await startBilling();
+    rtcEngine.registerEventHandler({
+      onJoinChannelSuccess: () => {
+        if (!isCurrent()) return;
+        rtcEngine.setEnableSpeakerphone(speakerRef.current);
       },
 
-      onRemoteAudioStateChanged: (_, audioUid, state) => {
-        if (audioUid !== remoteUid || state !== RemoteAudioState.RemoteAudioStateDecoding) {
+      onUserJoined: (_connection, joinedUid) => {
+        if (!isCurrent() || joinedUid !== remoteUid) return;
+        peerPresent = true;
+        updatePeerConnection();
+      },
+
+      onRemoteAudioStateChanged: (_connection, audioUid, state) => {
+        if (
+          !isCurrent() ||
+          audioUid !== remoteUid ||
+          state !== RemoteAudioState.RemoteAudioStateDecoding
+        ) {
           return;
         }
+        peerPresent = true;
         remoteAudioReadyRef.current = true;
-        startBilling();
+        updatePeerConnection();
       },
 
       onUserOffline: (_connection, offlineUid, reason) => {
-        if (offlineUid !== remoteUid) return;
+        if (!isCurrent() || offlineUid !== remoteUid) return;
+        peerPresent = false;
         remoteAudioReadyRef.current = false;
         if (reason === UserOfflineReasonType.UserOfflineQuit) {
           finishCallFromRemote(true, 'The call has ended.');
         } else {
-          connectedRef.current = false;
-          setConnected(false);
-          trackCallLifecycle('CallConnectionLost', {
-            role: isCaller ? 'caller' : 'expert',
-            ...(callId ? { call_id: callId } : {}),
-          });
-          pauseBilling();
-          setStatus(copy.call.reconnecting);
-          if (!peerRecoveryRef.current) {
-            peerRecoveryRef.current = setCallInterval(async () => {
-              peerRecoveryRef.current?.();
-              peerRecoveryRef.current = null;
-              await finishCall();
-            }, 120000);
-          }
+          markConnectionInterrupted();
         }
       },
 
-      onLocalAudioStateChanged: (_connection, state, reason) => {
-        if (callEndedRef.current) return;
-        if (
-          reason === LocalAudioStreamReason.LocalAudioStreamReasonInterrupted ||
-          reason === LocalAudioStreamReason.LocalAudioStreamReasonDeviceBusy
-        ) {
-          setStatus(copy.call.reconnecting);
-        } else if (
-          state === LocalAudioStreamState.LocalAudioStreamStateRecording ||
-          state === LocalAudioStreamState.LocalAudioStreamStateEncoding
-        ) {
-          setStatus(copy.call.connected);
-        }
-      },
-
-      onConnectionStateChanged: (_connection, state: ConnectionStateType) => {
+      onConnectionStateChanged: (_connection, state) => {
+        if (!isCurrent()) return;
         switch (state) {
-          case ConnectionStateType.ConnectionStateConnecting:
-            setStatus(copy.call.connecting);
-            break;
-
           case ConnectionStateType.ConnectionStateConnected:
-            setStatus(copy.call.connected);
+            transportInterrupted = false;
+            updatePeerConnection();
             break;
-
           case ConnectionStateType.ConnectionStateReconnecting:
-            setStatus(copy.call.reconnecting);
-            break;
-
           case ConnectionStateType.ConnectionStateDisconnected:
-            if (!callEndedRef.current) {
+            if (state === ConnectionStateType.ConnectionStateDisconnected) {
+              peerPresent = false;
               remoteAudioReadyRef.current = false;
-              connectedRef.current = false;
-              setConnected(false);
-              pauseBilling();
-              setStatus(copy.call.reconnecting);
+            }
+            if (!transportInterrupted) {
+              transportInterrupted = true;
+              markConnectionInterrupted();
             }
             break;
-
           case ConnectionStateType.ConnectionStateFailed:
-            finishCall();
+            void finishCall();
             break;
         }
       },
@@ -807,14 +837,20 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
     engine.current = rtcEngine;
 
-    rtcEngine.joinChannel(credentials.token, channelName, credentials.uid, {
-      channelProfile: isLegacyCall
-        ? ChannelProfileType.ChannelProfileCommunication
-        : ChannelProfileType.ChannelProfileLiveBroadcasting,
-      clientRoleType: ClientRoleType.ClientRoleBroadcaster,
-      publishMicrophoneTrack: true,
-      autoSubscribeAudio: true,
-    });
+    const result = rtcEngine.joinChannel(
+      credentials.token,
+      channelName,
+      credentials.uid,
+      {
+        channelProfile: isLegacyCall
+          ? ChannelProfileType.ChannelProfileCommunication
+          : ChannelProfileType.ChannelProfileLiveBroadcasting,
+        clientRoleType: ClientRoleType.ClientRoleBroadcaster,
+        publishMicrophoneTrack: true,
+        autoSubscribeAudio: true,
+      },
+    );
+    if (result !== 0) throw new Error(`Agora could not join the call (${result})`);
   }, [
     callRatePerMinute,
     callId,
@@ -829,7 +865,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     gender,
     requestPermission,
     pauseBilling,
-    startTimer,
     startBilling,
     remoteUid,
     uid,
@@ -860,8 +895,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   };
 
   const toggleSpeaker = () => {
-    const value = !speaker;
+    const value = !speakerRef.current;
 
+    speakerRef.current = value;
     setSpeaker(value);
 
     InCallManager.setForceSpeakerphoneOn(value);
@@ -975,6 +1011,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   useEffect(() => {
     let cancelled = false;
     callEndedRef.current = false;
+    roomReadyRef.current = false;
     initializeAgora(() => cancelled).catch(async error => {
       if (cancelled) return;
       console.error('Unable to initialize call:', error);
@@ -984,9 +1021,10 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     return () => {
       cancelled = true;
       callEndedRef.current = true;
+      connectedRef.current = false;
+      remoteAudioReadyRef.current = false;
       peerRecoveryRef.current?.();
       peerRecoveryRef.current = null;
-      stopTimer();
       stopBilling();
       stopCallRuntime();
 
@@ -1009,7 +1047,6 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     gender,
     initializeAgora,
     stopBilling,
-    stopTimer,
   ]);
 
   useEffect(() => {
@@ -1017,20 +1054,25 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       return;
     }
 
+    let observedCurrentCall = false;
     return RoomService.listenCallStatus(femaleUid, room => {
+      if (room.currentCallId !== callId) {
+        if (observedCurrentCall) void finishCall(false);
+        return;
+      }
+      observedCurrentCall = true;
       if (
         gender === 'female' &&
-        room?.status === 'active' &&
+        room.status === 'active' &&
         Number(room.chargedAmount || 0) >=
           normalizeCallRate(room.callRatePerMinute)
       ) {
         setBillingStarted(true);
       }
 
-      if (room?.status === 'ended' && gender === 'male') {
+      if (room.status === 'ended' && gender === 'male') {
         finishCallFromRemote(false, 'The call has ended.');
       } else if (
-        !room ||
         ['ended', 'waiting', 'offline', 'rejected', 'men_rejected'].includes(
           room.status,
         )
@@ -1038,7 +1080,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         finishCall(false);
       }
     });
-  }, [femaleUid, finishCall, finishCallFromRemote, gender]);
+  }, [callId, femaleUid, finishCall, finishCallFromRemote, gender]);
 
   return (
     <LinearGradient
@@ -1253,12 +1295,15 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           </View>
         )}
 
-        <View
-          style={[
+        <ScrollView
+          style={styles.callContent}
+          contentContainerStyle={[
             styles.avatarContainer,
             styles.avatarContainerCaller,
             compactLayout && styles.avatarContainerCompact,
           ]}
+          showsVerticalScrollIndicator={false}
+          bounces={false}
         >
           <LinearGradient
             colors={Colors.buttonGradient}
@@ -1366,31 +1411,13 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
               </Text>
             )}
 
-            {callTimerReady && (
-              <Text
-                style={[
-                  styles.callDurationLabel,
-                  styles.callDurationLabelCaller,
-                  compactLayout && styles.callDurationLabelCompact,
-                ]}
-              >
-                Call duration
-              </Text>
-            )}
-
-            {callTimerReady && (
-              <Text
-                style={[
-                  styles.timer,
-                  styles.timerCaller,
-                  compactLayout && styles.timerCompact,
-                ]}
-              >
-                {formatCallTime(displayedCallTime)}
-              </Text>
-            )}
+            <CallDuration
+              startedAt={durationStartedAt}
+              visible={visible}
+              compact={compactLayout}
+            />
           </View>
-        </View>
+        </ScrollView>
 
         <View
           style={[
@@ -1405,7 +1432,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
             <View style={styles.controlItem}>
               <TouchableOpacity
                 accessibilityLabel={
-                  muted ? 'Unmute microphone' : 'Mute microphone'
+                  speaker ? 'Turn speaker off' : 'Turn speaker on'
                 }
                 accessibilityRole="button"
                 style={[
@@ -1433,6 +1460,10 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
 
             <View style={styles.controlItem}>
               <TouchableOpacity
+                accessibilityLabel={
+                  muted ? 'Unmute microphone' : 'Mute microphone'
+                }
+                accessibilityRole="button"
                 style={[
                   styles.controlButton,
                   styles.controlButtonCaller,

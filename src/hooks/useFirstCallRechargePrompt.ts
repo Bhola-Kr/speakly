@@ -48,7 +48,7 @@ export function useFirstCallRechargePrompt(navigation: any) {
               {
                 text: copy.postCall.action,
                 onPress: () =>
-                  navigation.navigate('Wallet', { preferredAmount: 20 }),
+                  navigation.navigate('Wallet', { preferredAmount: 50 }),
               },
             ]);
           };
