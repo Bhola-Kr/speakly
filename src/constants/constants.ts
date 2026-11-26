@@ -184,16 +184,13 @@ export const calculateAge = (birthYear: number | string): string => {
 };
 
 export const CALL_RATE_PER_MINUTE = 5;
+export const MIN_CALL_BALANCE = 0.01;
 
 export const normalizeCallRate = (value: unknown): number => {
   const rate = Number(value);
   return Number.isFinite(rate) && rate > 0 ? rate : CALL_RATE_PER_MINUTE;
 };
 
-/**
- * Calculates call amount using the host's snapshotted per-minute rate.
- * With the ₹5 default: up to 1 minute = ₹5, and 1 min 1 sec = ₹10.
- */
 export const calculateCallAmount = (
   callStartedAt: number,
   callEndedAt: number = Date.now(),
@@ -201,8 +198,6 @@ export const calculateCallAmount = (
 ): number => {
   const durationMs = Math.max(0, callEndedAt - callStartedAt);
 
-  const durationMinutes = Math.ceil(durationMs / (60 * 1000));
-
-  // Minimum charge is 1 minute
-  return Math.max(1, durationMinutes) * normalizeCallRate(ratePerMinute);
+  const ratePaise = Math.round(normalizeCallRate(ratePerMinute) * 100);
+  return Math.round((durationMs * ratePaise) / 60_000) / 100;
 };

@@ -156,9 +156,7 @@ const CallRow = ({ call, now }: { call: ActiveCall; now: number }) => {
       ? null
       : Math.max(
           0,
-          (Math.floor(Math.max(0, balance) / call.rate) +
-            Math.floor(call.charged / call.rate)) *
-            60 -
+          Math.floor(((Math.max(0, balance) + call.charged) * 60) / call.rate) -
             elapsed,
         );
 

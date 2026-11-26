@@ -70,7 +70,7 @@ const RecentCallCard = ({ item, navigation }: Props) => {
 
   const handleCall = async () => {
     console.log('handleCall -> item', item);
-    if (calling || !canStartCall(item?.callRatePerMinute)) {
+    if (calling || !canStartCall()) {
       return;
     }
 

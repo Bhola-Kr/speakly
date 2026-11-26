@@ -253,10 +253,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
         setLoginVisible(true);
         return;
       }
-      if (
-        callInProgressRef.current ||
-        !canStartCall(Number(item?.profile?.price))
-      ) {
+      if (callInProgressRef.current || !canStartCall()) {
         return;
       }
 
@@ -332,7 +329,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
     try {
       setRandomCalling(true);
       const randomRoom = await RoomService.getRandomFemaleRoom();
-      if (!canStartCall(Number(randomRoom?.callRatePerMinute))) return;
+      if (!canStartCall()) return;
 
       await RoomService.callFemale(randomRoom?.female?.uid);
 

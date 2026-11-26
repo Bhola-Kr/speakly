@@ -20,6 +20,7 @@ import { getMaleAvatar } from '../constants/constants';
 import RoomService, { CallHistory } from '../firebase/RoomService';
 import Colors from '../constants/colors';
 import { copy } from '../constants/strings';
+import UI from '../constants/ui';
 import { sendHostFollowUpPush } from '../api/calls';
 import {
   HOST_FOLLOW_UP_MAX_LENGTH,
@@ -211,7 +212,7 @@ const FemaleHistoryScreen: React.FC<Props> = ({ navigation }) => {
       <View style={styles.backgroundGlowTwo} pointerEvents="none" />
 
       <View style={styles.header}>
-        <View>
+        <View style={styles.headerCopy}>
           <Text style={styles.title}>{copy.recents.title}</Text>
           <Text style={styles.subtitle}>
             {copy.recents.supportingText}
@@ -393,9 +394,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginHorizontal: 30,
-    marginTop: 20,
-    marginBottom: 22,
+    paddingHorizontal: UI.spacing.lg,
+    paddingBottom: UI.spacing.sm,
+  },
+  headerCopy: {
+    flex: 1,
+    marginRight: UI.spacing.md,
   },
   title: {
     color: COLORS.navy,
@@ -423,6 +427,7 @@ const styles = StyleSheet.create({
     elevation: 4,
   },
   listContent: {
+    paddingHorizontal: UI.spacing.lg,
     paddingBottom: 120,
   },
   emptyListContent: {
@@ -431,9 +436,7 @@ const styles = StyleSheet.create({
   dateContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginHorizontal: 18,
-    marginTop: 5,
-    marginBottom: 16,
+    marginBottom: UI.spacing.sm,
   },
   line: {
     flex: 1,
@@ -460,7 +463,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     overflow: 'hidden',
-    marginHorizontal: 18,
     marginBottom: 16,
     paddingHorizontal: 16,
     paddingVertical: 14,

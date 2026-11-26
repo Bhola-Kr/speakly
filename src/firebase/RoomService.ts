@@ -2,12 +2,16 @@ import auth from '@react-native-firebase/auth';
 import Api from '../api/api';
 import firebaseDatabase from '@react-native-firebase/database';
 import { scopedDatabase as database } from './firebase';
-import { normalizeCallRate } from '../constants/constants';
+import {
+  calculateCallAmount,
+  MIN_CALL_BALANCE,
+  normalizeCallRate,
+} from '../constants/constants';
 import { sendIncomingCallPush } from '../api/calls';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FEMALE_AVAILABILITY_KEY = 'femaleAvailabilityEnabled';
-const CALL_MINUTE_MS = 60 * 1000;
+const LEGACY_BILLING_GRACE_MS = 75_000;
 export const CALL_IDLE_TIMEOUT_MS = 120 * 1000;
 export const HOST_CALL_COMPLETION_LIMIT = 50;
 
@@ -85,13 +89,17 @@ export interface Room {
   callRequestedAt?: number | null;
   callStartedAt?: number | null;
   chargedAmount?: number | null;
+  billingUpdatedAt?: number | null;
   legacyLastChargedAt?: number | null;
+  legacyBillingStartedAt?: number | null;
+  legacyBilledThrough?: number | null;
   callRatePerMinute?: number;
   callSettled?: boolean | null;
 }
 
 class RoomService {
   private availabilityUpdateInProgress = false;
+  private legacyBillingRequest: Promise<boolean> = Promise.resolve(false);
 
   private getCurrentUser() {
     const user = auth().currentUser;
@@ -156,6 +164,7 @@ class RoomService {
     femaleUid: string,
     terminalStatus: RoomStatus,
     callId?: string,
+    delayMs = 1000,
   ) {
     setTimeout(() => {
       database()
@@ -177,7 +186,10 @@ class RoomService {
             male: null,
             callStartedAt: null,
             chargedAmount: null,
+            billingUpdatedAt: null,
             legacyLastChargedAt: null,
+            legacyBillingStartedAt: null,
+            legacyBilledThrough: null,
             callSettled: null,
             updatedAt: Date.now(),
           };
@@ -192,7 +204,7 @@ class RoomService {
           }
         })
         .catch(error => console.error('Unable to reset room:', error));
-    }, 1000);
+    }, delayMs);
   }
 
   async restoreHostStatusAfterCall(femaleUid: string) {
@@ -392,7 +404,7 @@ class RoomService {
     } else {
       const host = await this.getUser(femaleUid);
       callRatePerMinute = normalizeCallRate(host.profile?.price);
-      if (Number(male.wallet?.balance || 0) < callRatePerMinute) {
+      if (Number(male.wallet?.balance || 0) < MIN_CALL_BALANCE) {
         throw new Error('Insufficient wallet balance');
       }
       const channelName = legacyCallChannel(callId);
@@ -440,7 +452,10 @@ class RoomService {
       room.callRequestedAt = Date.now();
       room.callStartedAt = null;
       room.chargedAmount = 0;
+      room.billingUpdatedAt = null;
       room.legacyLastChargedAt = null;
+      room.legacyBillingStartedAt = null;
+      room.legacyBilledThrough = null;
       room.callSettled = null;
       room.male = {
         uid: firebaseUser.uid,
@@ -637,7 +652,7 @@ class RoomService {
     await presenceRef.remove();
   }
 
-  async chargeCallMinute(
+  async updateCallBilling(
     femaleUid: string,
     callId: string,
     isLegacyCall: boolean,
@@ -645,46 +660,107 @@ class RoomService {
     if (!callId) return false;
     if (!isLegacyCall) return (await Api.chargeVerifiedCall(callId)).charged;
 
+    return this.queueLegacyBilling(femaleUid, callId);
+  }
+
+  private queueLegacyBilling(femaleUid: string, callId: string, closing = false) {
+    const now = Date.now();
+    const request = this.legacyBillingRequest
+      .catch(() => false)
+      .then(() => this.updateLegacyBilling(femaleUid, callId, now, closing));
+    this.legacyBillingRequest = request;
+    return request;
+  }
+
+  private async updateLegacyBilling(
+    femaleUid: string,
+    callId: string,
+    now: number,
+    closing: boolean,
+  ) {
     const { uid } = this.getCurrentUser();
     const roomRef = database().ref(`rooms/${femaleUid}`);
-    const now = Date.now();
     const canCharge = (room: Room | null): room is Room =>
-      room?.status === 'active' &&
+      room?.status === (closing ? 'ended' : 'active') &&
       room.currentCallId === callId &&
       room.agora?.channelName === legacyCallChannel(callId) &&
       room.male?.uid === uid &&
-      now - getCallProgressTime(room, now) <= CALL_IDLE_TIMEOUT_MS;
-    const minuteAlreadyPaid = (room: Room) =>
-      now - Number(room.legacyLastChargedAt || 0) < CALL_MINUTE_MS;
+      (closing || now - getCallProgressTime(room, now) <= CALL_IDLE_TIMEOUT_MS);
 
     const room = (await roomRef.once('value')).val() as Room | null;
     if (!canCharge(room)) return false;
-    if (minuteAlreadyPaid(room)) return true;
+    const startedAt =
+      room.legacyBillingStartedAt ||
+      (room.legacyLastChargedAt && room.callStartedAt) ||
+      (closing ? 0 : now);
+    if (!startedAt) {
+      if (closing) await this.saveLegacyCallHistory(room, room.updatedAt);
+      return false;
+    }
 
     const rate = normalizeCallRate(room.callRatePerMinute);
+    const lastCheckedAt = Number(room.legacyLastChargedAt) || startedAt;
+    const through = Math.max(
+      startedAt,
+      Math.min(
+        closing ? room.updatedAt : now,
+        lastCheckedAt + LEGACY_BILLING_GRACE_MS,
+      ),
+    );
+    const alreadyCharged = Number(room.chargedAmount || 0);
     const balanceRef = database().ref(`users/${uid}/wallet/balance`);
+    let amount = 0;
+    let billedThrough = startedAt;
+    let canContinue = false;
     const debit = await balanceRef.transaction(balance => {
       if (balance === null) return null;
-      const currentBalance = Number(balance);
-      if (currentBalance >= rate) return currentBalance - rate;
+      const availablePaise = Math.round((Number(balance) + alreadyCharged) * 100);
+      const ratePaise = Math.max(1, Math.round(rate * 100));
+      const affordableMs = Math.max(
+        0,
+        Math.ceil(((availablePaise + 0.5) * 60_000) / ratePaise) - 1,
+      );
+      billedThrough = Math.min(through, startedAt + affordableMs);
+      amount = calculateCallAmount(startedAt, billedThrough, ratePaise / 100);
+      canContinue =
+        availablePaise > 0 &&
+        billedThrough < startedAt + affordableMs &&
+        now <= lastCheckedAt + LEGACY_BILLING_GRACE_MS;
+      return Math.round((Number(balance) + alreadyCharged - amount) * 100) / 100;
     });
     if (!debit.committed || !debit.snapshot.exists()) return false;
 
     const billingUpdate = await roomRef.transaction(current => {
       if (current === null) return null;
-      if (!canCharge(current) || minuteAlreadyPaid(current)) return;
+      if (
+        !canCharge(current) ||
+        current.legacyLastChargedAt !== room.legacyLastChargedAt ||
+        Number(current.chargedAmount || 0) !== alreadyCharged
+      ) return;
       return {
         ...current,
-        chargedAmount: Number(current.chargedAmount || 0) + rate,
-        legacyLastChargedAt: firebaseDatabase.ServerValue.TIMESTAMP,
-        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
+        chargedAmount: amount,
+        legacyBillingStartedAt: startedAt,
+        legacyBilledThrough: billedThrough,
+        legacyLastChargedAt: now,
+        updatedAt: closing ? current.updatedAt : now,
       };
     });
-    if (billingUpdate.committed && billingUpdate.snapshot.exists()) return true;
+    if (!billingUpdate.committed || !billingUpdate.snapshot.exists()) {
+      await balanceRef.transaction(balance =>
+        Math.round((Number(balance || 0) + amount - alreadyCharged) * 100) / 100,
+      );
+      return false;
+    }
 
-    await balanceRef.transaction(balance => Number(balance || 0) + rate);
-    const current = billingUpdate.snapshot.val() as Room | null;
-    return canCharge(current) && minuteAlreadyPaid(current);
+    if (closing) {
+      await this.saveLegacyCallHistory(billingUpdate.snapshot.val(), room.updatedAt);
+    }
+    return canContinue;
+  }
+
+  async settleLegacyCall(femaleUid: string, callId: string) {
+    await this.queueLegacyBilling(femaleUid, callId, true);
   }
 
   private requestVerifiedClose(callId: string) {
@@ -719,6 +795,16 @@ class RoomService {
     });
 
     const room = transaction.snapshot.val() as Room | null;
+    if (
+      isLegacyCall &&
+      room?.status === 'ended' &&
+      room.currentCallId === callId &&
+      room.male?.uid === auth().currentUser?.uid
+    ) {
+      await this.settleLegacyCall(femaleUid, callId).catch(error =>
+        console.warn('Unable to settle legacy call:', error),
+      );
+    }
     if (!transaction.committed || !room) {
       return;
     }
@@ -726,11 +812,11 @@ class RoomService {
     this.restoreHostStatusAfterCall(femaleUid).catch(error =>
       console.warn('Unable to restore host status after call:', error),
     );
-    this.scheduleRoomReset(femaleUid, 'ended', callId);
+    this.scheduleRoomReset(femaleUid, 'ended', callId, isLegacyCall ? 5000 : 1000);
     this.logExpertActivity(femaleUid, 'online', room.currentCallId).catch(
       error => console.warn('Unable to record expert activity:', error),
     );
-    if (room.agora?.channelName === legacyCallChannel(callId)) {
+    if (isLegacyCall && !room.callStartedAt) {
       await this.saveLegacyCallHistory(room, endedAt);
     }
   }
@@ -739,19 +825,18 @@ class RoomService {
     if (!room.currentCallId || !room.male?.uid || !room.female?.uid) return;
 
     const rate = normalizeCallRate(room.callRatePerMinute);
-    const recordedAmount = Number(room.chargedAmount);
-    const billedMinutes =
-      Number.isFinite(recordedAmount) && recordedAmount > 0
-        ? Math.round(recordedAmount / rate)
-        : 0;
+    const startedAt = room.legacyBillingStartedAt || room.callStartedAt || 0;
+    const duration = startedAt
+      ? Math.max(0, (room.legacyBilledThrough || endedAt) - startedAt)
+      : 0;
     const history: CallHistory = {
       callId: room.currentCallId,
-      startedAt: room.callRequestedAt || room.callStartedAt || room.createdAt,
+      startedAt: startedAt || room.callRequestedAt || room.createdAt,
       endedAt,
-      duration: billedMinutes * CALL_MINUTE_MS,
-      amount: billedMinutes * rate,
+      duration,
+      amount: Number(room.chargedAmount || 0),
       callRatePerMinute: rate,
-      status: billedMinutes > 0 ? 'Completed' : 'Missed',
+      status: duration > 0 ? 'Completed' : 'Missed',
       maleInfo: room.male,
       femaleInfo: room.female,
     };

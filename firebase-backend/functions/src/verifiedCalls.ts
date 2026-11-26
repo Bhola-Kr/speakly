@@ -7,16 +7,24 @@ import {
 import { RtcRole, RtcTokenBuilder } from 'agora-token';
 import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
-import { authenticatedUid } from './expertCompensation.js';
+import {
+  authenticatedUid,
+  DEFAULT_EXPERT_CALL_RATE_PER_MINUTE,
+} from './expertCompensation.js';
 import { getAgoraRtcWebhookSecret, getVerifiedAgoraConfig, verifiedCallsEnabled } from './secrets.js';
+import {
+  affordableCallDurationMs,
+  BILLING_MINUTE_MS,
+  callAmountPaise,
+  MAX_CALL_MS,
+} from './verifiedCallMath.js';
 const ROOT = 'speakly';
-const BILLING_MINUTE_MS = 60_000;
-const MAX_CALL_MS = 60 * BILLING_MINUTE_MS;
 const SESSIONS = ROOT + '/verifiedRtcCalls';
 const LATE_EVENT_GRACE_MS = 90_000;
 export const VERIFIED_CHANNEL_PREFIX = 'verified_';
 const MAX_RATE_PAISE = 1_000_000;
-const MINUTE_RETRY_GRACE_MS = 1500;
+// Allow clients that still check in once a minute to finish their calls.
+const BILLING_CHECK_GRACE_MS = 75_000;
 
 type Party = {
   uid: string;
@@ -37,9 +45,19 @@ type Session = {
   sealedAt?: number;
   finishedAt?: number;
 };
-type Debit = { at: number; totalPaise: number };
+type Debit = { at: number; cashPaise?: number; totalPaise: number };
+type ElapsedBilling = {
+  startedAt: number;
+  checkedAt: number;
+  endedAt: number;
+  durationMs: number;
+  billedPaise: number;
+  cashPaise: number;
+  exhausted?: boolean;
+};
 type DebitLedger = {
   entries?: Record<string, Debit>;
+  elapsed?: ElapsedBilling;
   closed?: boolean;
   refunded?: boolean;
 };
@@ -65,6 +83,115 @@ const party = (uid: string, user: any): Party => ({
   tamilName: String(user.profile?.tamilName || ''),
   avatarId: user.profile?.avatarId ?? 1,
 });
+
+function migrateMinuteDebits(entries: Record<string, Debit>, through: number) {
+  const ordered = Object.values(entries).sort((a, b) => a.at - b.at);
+  const startedAt = ordered[0].at;
+  let endedAt = startedAt;
+  let durationMs = 0;
+  let billedPaise = 0;
+  let cashPaise = 0;
+  for (const entry of ordered) {
+    const start = Math.max(endedAt, entry.at);
+    const end = Math.min(through, entry.at + BILLING_MINUTE_MS);
+    if (end > start) {
+      durationMs += end - start;
+      endedAt = end;
+    }
+    billedPaise += entry.totalPaise;
+    cashPaise += entry.cashPaise ?? 0;
+  }
+  return {
+    startedAt,
+    checkedAt: ordered[ordered.length - 1].at,
+    endedAt,
+    durationMs,
+    billedPaise,
+    cashPaise,
+  };
+}
+
+function updateCallBilling(
+  wallet: any,
+  id: string,
+  session: Session,
+  at: number,
+  closing = false,
+) {
+  if (wallet === null) return null;
+  const ledger: DebitLedger = wallet.verifiedCallDebits?.[id] || {};
+  // A close and an in-flight billing check can reach the wallet in either order.
+  if (ledger.closed) return undefined;
+  const balance = moneyPaise(wallet.balance);
+  const cash = Math.min(balance, moneyPaise(wallet.paidBalance));
+  const deadline = Math.min(at, session.expiresAt);
+  const entries = !ledger.refunded && ledger.entries;
+  const legacy = entries && Object.keys(entries).length > 0 ? entries : undefined;
+  const previous: ElapsedBilling | undefined =
+    ledger.elapsed ?? (legacy ? migrateMinuteDebits(legacy, deadline) : undefined);
+  if (!previous && !closing && balance === 0) return undefined;
+  if (!previous && closing) {
+    return {
+      ...wallet,
+      verifiedCallDebits: {
+        ...wallet.verifiedCallDebits,
+        [id]: { ...ledger, closed: true },
+      },
+    };
+  }
+  if (
+    ledger.elapsed &&
+    !closing &&
+    (ledger.elapsed.exhausted || ledger.elapsed.checkedAt >= at)
+  ) {
+    return undefined;
+  }
+
+  const startedAt = previous?.startedAt ?? at;
+  const checkedAt = previous?.checkedAt ?? at;
+  const lastEnd = previous?.endedAt ?? at;
+  const limit = previous?.exhausted ? lastEnd : checkedAt + BILLING_CHECK_GRACE_MS;
+  // Existing prepaid minutes are reconciled once. A close uses only time
+  // covered by those debits, while a live check can begin elapsed billing.
+  const through =
+    !ledger.elapsed && legacy && closing
+      ? lastEnd
+      : Math.max(startedAt, Math.min(deadline, limit));
+  const coveredMs = Math.max(0, (previous?.durationMs ?? 0) + through - lastEnd);
+  const alreadyBilled = previous?.billedPaise ?? 0;
+  const affordableMs = affordableCallDurationMs(
+    balance + alreadyBilled,
+    session.callerRatePaise,
+  );
+  const durationMs = Math.min(coveredMs, affordableMs);
+  const billedPaise = callAmountPaise(durationMs, session.callerRatePaise);
+  const difference = billedPaise - alreadyBilled;
+  const alreadyCash = previous?.cashPaise ?? 0;
+  const cashDifference =
+    difference < 0
+      ? -Math.min(alreadyCash, -difference)
+      : Math.max(0, difference - (balance - cash));
+  const elapsed: ElapsedBilling = {
+    startedAt,
+    checkedAt: Math.max(at, checkedAt),
+    endedAt: through - (coveredMs - durationMs),
+    durationMs,
+    billedPaise,
+    cashPaise: alreadyCash + cashDifference,
+    exhausted: Boolean(
+      previous?.exhausted || durationMs >= affordableMs || deadline > limit,
+    ),
+  };
+  return {
+    ...wallet,
+    balance: (balance - difference) / 100,
+    paidBalance: (cash - cashDifference) / 100,
+    verifiedCallDebits: {
+      ...wallet.verifiedCallDebits,
+      [id]: { elapsed, closed: closing },
+    },
+  };
+}
 
 export const authenticatedCallRoute =
   (handler: (req: Request, res: Response, uid: string) => Promise<unknown>) =>
@@ -123,7 +250,7 @@ export const createVerifiedCall = authenticatedCallRoute(
         .json({ success: false, message: 'This host is unavailable' });
     }
     const callerRatePaise = ratePaise(host.profile?.price, 500);
-    if (moneyPaise(caller.wallet?.balance) < callerRatePaise) {
+    if (moneyPaise(caller.wallet?.balance) === 0) {
       return res
         .status(409)
         .json({ success: false, message: 'Insufficient wallet balance' });
@@ -153,7 +280,10 @@ export const createVerifiedCall = authenticatedCallRoute(
       callerRtcUid,
       hostRtcUid,
       callerRatePaise,
-      hostRatePaise: ratePaise(hostRate?.callRatePerMinute, 100),
+      hostRatePaise: ratePaise(
+        hostRate?.callRatePerMinute,
+        DEFAULT_EXPERT_CALL_RATE_PER_MINUTE * 100,
+      ),
       createdAt,
       expiresAt: createdAt + MAX_CALL_MS,
     };
@@ -269,65 +399,27 @@ export const chargeVerifiedCall = authenticatedCallRoute(
       return res.json({ charged: false });
     }
 
-    // Record the minute in the same transaction that charges the wallet.
     const wallet = db().ref(ROOT + '/users/' + uid + '/wallet');
-    const result = await wallet.transaction(current => {
-      if (current === null) return null;
-      const ledger: DebitLedger = current.verifiedCallDebits?.[id] || {};
-      if (ledger.closed) return undefined;
-      const entries = Object.values(ledger.entries || {});
-      const lastAt = entries.reduce(
-        (latest, entry) => Math.max(latest, entry.at),
-        0,
-      );
-      if (lastAt && now - lastAt < BILLING_MINUTE_MS - MINUTE_RETRY_GRACE_MS)
-        return undefined;
-      if (entries.length >= MAX_CALL_MS / BILLING_MINUTE_MS) return undefined;
-      const balance = moneyPaise(current.balance);
-      if (balance < session.callerRatePaise) return undefined;
-      const cash = Math.min(balance, moneyPaise(current.paidBalance));
-      const cashPaise = Math.max(0, session.callerRatePaise - (balance - cash));
-      return {
-        ...current,
-        balance: (balance - session.callerRatePaise) / 100,
-        paidBalance: (cash - cashPaise) / 100,
-        verifiedCallDebits: {
-          ...current.verifiedCallDebits,
-          [id]: {
-            entries: {
-              ...ledger.entries,
-              [now]: {
-                at: now,
-                cashPaise,
-                totalPaise: session.callerRatePaise,
-              },
-            },
-          },
-        },
-      };
-    });
+    const result = await wallet.transaction(current =>
+      updateCallBilling(current, id, session, now),
+    );
     const ledger = result.snapshot.val()?.verifiedCallDebits?.[id] as
       | DebitLedger
       | undefined;
-    const entries = Object.values(ledger?.entries || {});
-    const charged =
-      !ledger?.closed &&
-      entries.some(
-        entry =>
-          entry.at <= now &&
-          now - entry.at < BILLING_MINUTE_MS - MINUTE_RETRY_GRACE_MS,
-      );
-    if (result.committed && charged) {
+    const elapsed = ledger?.elapsed;
+    const charged = Boolean(elapsed && !ledger?.closed && !elapsed.exhausted);
+    if (result.committed && elapsed) {
       await roomRef
         .transaction(current => {
           if (current === null) return null;
           if (current.status !== 'active' || current.currentCallId !== id)
             return undefined;
+          if (current.billingUpdatedAt > elapsed.checkedAt) return undefined;
           return {
             ...current,
-            chargedAmount:
-              entries.reduce((sum, entry) => sum + entry.totalPaise, 0) / 100,
-            updatedAt: Date.now(),
+            chargedAmount: elapsed.billedPaise / 100,
+            billingUpdatedAt: elapsed.checkedAt,
+            updatedAt: elapsed.checkedAt,
           };
         })
         .catch(error =>
@@ -481,26 +573,17 @@ async function creditClosedCall(id: string, session: Session) {
   const now = Date.now();
 
   const walletRef = db().ref(ROOT + '/users/' + session.caller.uid + '/wallet');
-  const captured = await walletRef.transaction(current => {
-    if (current === null) return null;
-    const ledger: DebitLedger = current.verifiedCallDebits?.[id] || {};
-    if (ledger.closed) return undefined;
-    return {
-      ...current,
-      verifiedCallDebits: {
-        ...current.verifiedCallDebits,
-        [id]: { ...ledger, closed: true },
-      },
-    };
-  });
+  const closedAt = session.closedAt;
+  const captured = await walletRef.transaction(current =>
+    updateCallBilling(current, id, session, closedAt, true),
+  );
   const ledger = captured.snapshot.val()?.verifiedCallDebits?.[id] as DebitLedger | undefined;
-  const entries = ledger?.refunded ? [] : Object.values(ledger?.entries || {});
-  const billedPaise = entries.reduce((total, entry) => total + entry.totalPaise, 0);
-  const earningsPaise = Math.min(billedPaise, entries.length * session.hostRatePaise);
-  if (billedPaise > 0) {
-    const startedAt = Math.min(...entries.map(entry => entry.at));
-    const endedAt = Math.max(startedAt, session.closedAt);
-    const durationMs = endedAt - startedAt;
+  const elapsed = ledger?.elapsed;
+  const earningsPaise = elapsed
+    ? callAmountPaise(elapsed.durationMs, session.hostRatePaise)
+    : 0;
+  if (elapsed && elapsed.durationMs > 0) {
+    const { startedAt, endedAt, durationMs, billedPaise } = elapsed;
     const history = {
       callId: id,
       startedAt,
@@ -555,7 +638,7 @@ async function creditClosedCall(id: string, session: Session) {
   await ref.update({ readyAt: null, finishedAt: now, events: null });
   logger.info('Call earnings credited from recorded charges', {
     callId: id,
-    debitCount: entries.length,
+    durationMs: elapsed?.durationMs ?? 0,
     earningsPaise,
   });
 }

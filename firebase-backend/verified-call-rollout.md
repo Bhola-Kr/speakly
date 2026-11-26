@@ -1,6 +1,6 @@
 # Call earnings
 
-When a call ends, the backend credits the host once for each minute charged to the caller. The host receives their configured minute rate, capped at the total charge. All wallet funds count, including promotional credit. Calls with no charge create no host earnings.
+Verified calls charge the caller's per-minute rate prorated to elapsed call time. At hangup, the backend settles the final partial interval and credits the host at their configured rate for the same duration. The default host rate is ₹1 per minute. Wallet amounts are rounded to the nearest paise. Promotional wallet credit can pay for calls.
 
 The call close API applies earnings immediately. Signed Agora leave and channel destroy callbacks can also close the call. Earnings use the wallet debit records and do not require RTC attendance records or a settlement job.
 
@@ -32,6 +32,6 @@ In the Agora Console, select the notification region nearest Firebase `us-centra
 
 ## Check a call manually
 
-1. Use updated builds on both devices and place a call with enough wallet balance to charge a minute. Promo credit is accepted.
+1. Use updated builds on both devices and place a call. At ₹5 per minute for the caller and ₹1 per minute for the host, a 30-second call should charge ₹2.50 and credit ₹0.50.
 2. Hang up on either device and confirm the peer exits the call. Agora callbacks can be found with the Firebase log filter `jsonPayload.message="Agora RTC callback" AND jsonPayload.callId="<callId>"`.
 3. Check for `Call earnings credited from recorded charges` and confirm the host earnings entry at `speakly/users/<hostUid>/expertEarnings/verifiedCreditedCalls/<callId>`. Both users can see the charged call in their call history.

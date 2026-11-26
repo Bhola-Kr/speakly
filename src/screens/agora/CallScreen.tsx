@@ -81,7 +81,7 @@ type Props = {
 };
 
 const LOW_BALANCE_MINUTES = 3;
-const BILLING_INTERVAL_MS = 60 * 1000;
+const BILLING_INTERVAL_MS = 5_000;
 const LEGACY_AGORA_APP_ID = '7987e176f76542f4b8998d6e8e88f5db';
 
 const formatCallTime = (seconds: number) =>
@@ -231,7 +231,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const callConnectedAtRef = useRef(0);
   const callEndTrackedRef = useRef(false);
   const freeTrialTrackedRef = useRef(false);
-  const minuteChargedRef = useRef(false);
+  const billingAuthorizedRef = useRef(false);
 
   const [durationStartedAt, setDurationStartedAt] = useState(0);
   const [roomStartedAt, setRoomStartedAt] = useState(0);
@@ -262,13 +262,10 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         ? Math.max(0, walletBalance)
         : null
       : callerBalance;
-  const estimatedMinutesRemaining =
-    freeCallSecondsRemaining > 0
-      ? Math.ceil(freeCallSecondsRemaining / 60)
-      : displayedBalance === null
+  const estimatedSecondsRemaining =
+    displayedBalance === null
       ? null
-      : Math.floor(displayedBalance / callRatePerMinute) +
-        (billingStarted ? 1 : 0);
+      : Math.floor((displayedBalance * 60) / callRatePerMinute);
   const countdownBalance = gender === 'male' ? walletBalance : callerBalance;
 
   useEffect(() => {
@@ -303,7 +300,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           return;
         }
 
-        const endsAt = roomStartedAt + config.freeMinutes * BILLING_INTERVAL_MS;
+        const endsAt = roomStartedAt + config.freeMinutes * 60_000;
         setFreeCallMinutes(config.freeMinutes);
         setFreeCallAmount(
           Number.isFinite(creditedAmount) && creditedAmount > 0
@@ -348,9 +345,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       return;
     }
 
-    // The current minute is already paid. Two further payable minutes means
-    // the call has three minutes remaining, including the current minute.
-    const countdownThreshold = callRatePerMinute * (LOW_BALANCE_MINUTES - 1);
+    const countdownThreshold = callRatePerMinute * LOW_BALANCE_MINUTES;
     if (countdownBalance > countdownThreshold) {
       countdownAlertedRef.current = false;
       return;
@@ -435,7 +430,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
             durationSeconds,
             freeWindowActive: freeTrialTrackedRef.current,
             signupOfferClaimed: signupOfferClaimedRef.current,
-            billed: minuteChargedRef.current,
+            billed: billingAuthorizedRef.current,
           });
         }
       }
@@ -486,6 +481,11 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       }
 
       await endingRoom;
+      if (!updateRoom && isLegacyCall && isCaller && femaleUid && callId) {
+        await RoomService.settleLegacyCall(femaleUid, callId).catch(error =>
+          console.warn('Unable to settle legacy call:', error),
+        );
+      }
     },
     [
       avatarId,
@@ -555,14 +555,14 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     await ending;
   }, [finishCall]);
 
-  const chargeNextMinute = useCallback(async () => {
+  const checkCallBilling = useCallback(async () => {
     try {
-      const charged = await RoomService.chargeCallMinute(
+      const charged = await RoomService.updateCallBilling(
         femaleUid,
         callId,
         isLegacyCall,
       );
-      if (charged) minuteChargedRef.current = true;
+      if (charged) billingAuthorizedRef.current = true;
       return charged;
     } catch (error) {
       console.warn('Unable to charge call:', error);
@@ -587,7 +587,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     billingStartingRef.current = true;
 
     try {
-      const firstMinuteCharged = await chargeNextMinute();
+      const billingAuthorized = await checkCallBilling();
 
       if (
         callEndedRef.current ||
@@ -598,7 +598,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         return;
       }
 
-      if (!firstMinuteCharged) {
+      if (!billingAuthorized) {
         await endForInsufficientBalance();
         return;
       }
@@ -614,16 +614,16 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
             Date.now() >= freeCallEndsAtRef.current)
         )
           return;
-        const nextMinuteCharged = await chargeNextMinute();
+        const billingCanContinue = await checkCallBilling();
 
-        if (!nextMinuteCharged) {
+        if (!billingCanContinue) {
           await endForInsufficientBalance();
         }
       }, BILLING_INTERVAL_MS);
     } finally {
       billingStartingRef.current = false;
     }
-  }, [chargeNextMinute, endForInsufficientBalance, gender]);
+  }, [checkCallBilling, endForInsufficientBalance, gender]);
 
   const initializeAgora = useCallback(async (isCancelled: () => boolean) => {
     if (!callId || (!isLegacyCall && channelName !== `verified_${callId}`)) {
@@ -1064,8 +1064,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       if (
         gender === 'female' &&
         room.status === 'active' &&
-        Number(room.chargedAmount || 0) >=
-          normalizeCallRate(room.callRatePerMinute)
+        Number(room.chargedAmount || 0) > 0
       ) {
         setBillingStarted(true);
       }
@@ -1399,15 +1398,16 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
                   {gender === 'male' ? 'Your balance' : 'Caller balance'}
                 </Text>
                 <Text style={styles.callerBalanceValue}>
-                  ₹{Math.floor(displayedBalance).toLocaleString()}
+                  ₹{displayedBalance.toFixed(2)}
                 </Text>
               </View>
             )}
-            {estimatedMinutesRemaining !== null && (
+            {(freeCallSecondsRemaining > 0 ||
+              estimatedSecondsRemaining !== null) && (
               <Text style={styles.balanceEstimate}>
                 {freeCallSecondsRemaining > 0
-                  ? `Free call: about ${estimatedMinutesRemaining} min left`
-                  : `About ${estimatedMinutesRemaining} min of calling left`}
+                  ? `Free call: ${formatCallTime(freeCallSecondsRemaining)} left`
+                  : `About ${formatCallTime(estimatedSecondsRemaining ?? 0)} of calling left`}
               </Text>
             )}
 

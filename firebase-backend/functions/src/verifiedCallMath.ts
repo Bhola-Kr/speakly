@@ -12,6 +12,12 @@ export type RtcEvent = {
 
 export type Debit = { at: number; cashPaise: number; totalPaise: number };
 
+export const callAmountPaise = (durationMs: number, ratePaise: number) =>
+  Math.round((durationMs * ratePaise) / BILLING_MINUTE_MS);
+
+export const affordableCallDurationMs = (balancePaise: number, ratePaise: number) =>
+  Math.ceil(((balancePaise + 0.5) * BILLING_MINUTE_MS) / ratePaise) - 1;
+
 type Interval = { start: number; end: number };
 
 function connectedIntervals(events: RtcEvent[], uid: number, deadline: number) {

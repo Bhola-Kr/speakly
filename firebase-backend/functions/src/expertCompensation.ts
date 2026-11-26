@@ -4,7 +4,7 @@ import { logger } from 'firebase-functions';
 import { onValueWritten } from 'firebase-functions/v2/database';
 
 const DATA_ROOT = 'speakly';
-const DEFAULT_EXPERT_CALL_RATE_PER_MINUTE = 1;
+export const DEFAULT_EXPERT_CALL_RATE_PER_MINUTE = 1;
 const GENERAL_NOTIFICATION_CHANNEL_ID = 'voicetamil_general';
 
 const notificationDeliveryOptions = {

@@ -78,6 +78,7 @@ export const finalizeEndedCall = async (expertUid: string, endedRoom: any) => {
       male: null,
       callStartedAt: null,
       chargedAmount: null,
+      billingUpdatedAt: null,
       callSettled: null,
       updatedAt: Date.now(),
     };
