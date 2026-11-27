@@ -74,6 +74,13 @@ The caller requests `/sendCallNotification` after claiming a room. The backend
 validates the caller and room, sets a 50-second ringing deadline, and sends a
 high-priority, data-only Android FCM message that expires with the call.
 
+Call pushes go to the host’s registered installations. Firebase rejections retire
+the rejected token, and app startup, foregrounding, token refresh, and Go Online
+sync the current installation. Go Online checks that registration succeeds before
+marking the host available. The caller hears ringback after the host app reports
+an in-app alert or Android posts the incoming call notification. A foreground host
+can still answer from the room listener when push dispatch fails.
+
 On Android, the native messaging service posts an incoming call notification
 before React starts. With notifications and full-screen intent access enabled,
 the locked device can open an incoming-call screen over the keyguard. The

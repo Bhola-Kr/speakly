@@ -22,7 +22,7 @@ import notifee, {
 } from '@notifee/react-native';
 import { hasCompletedSignup } from '../utils/profileValidation';
 import { scopedDatabase as database } from '../firebase/firebase';
-import type { Room } from '../firebase/RoomService';
+import RoomService, { type Room } from '../firebase/RoomService';
 
 const CHANNEL_ID = 'voicetamil_general';
 // Android notification-channel sound settings are immutable after creation.
@@ -31,8 +31,10 @@ const CHANNEL_ID = 'voicetamil_general';
 const INCOMING_CALL_CHANNEL_ID = 'speakly_incoming_calls_v4';
 const PENDING_ACCEPTED_CALL_KEY = 'pendingAcceptedNotificationCall';
 const HANDLED_CALL_KEY = 'handledNotificationCall';
+const CALL_PUSH_DEVICE_KEY = 'callPushDeviceId';
 const ACTION_TTL_MS = 60_000;
 const CALL_RING_MS = 50_000;
+const PUSH_REGISTRATION_REFRESH_MS = 24 * 60 * 60 * 1000;
 const nativeCallNotification =
   Platform.OS === 'android' ? NativeModules.CallNotification : undefined;
 export const ACCEPTED_CALL_EVENT = 'SpeaklyAcceptedNotificationCall';
@@ -263,44 +265,7 @@ export async function handleNotificationEvent(event: Event) {
     await cancelIncomingCallNotification(callId);
     return;
   }
-  const currentUid = auth().currentUser?.uid;
-  if (!femaleUid || !callId || currentUid !== femaleUid) return;
-
-  const roomRef = database().ref(`rooms/${femaleUid}`);
-  const transaction = await roomRef.transaction(room => {
-    if (!room || room.status !== 'ringing' || room.currentCallId !== callId) {
-      return;
-    }
-    return {
-      ...room,
-      status: 'rejected',
-      updatedAt: Date.now(),
-    };
-  });
-
-  if (transaction.committed) {
-    {
-      await database().ref(`users/${femaleUid}/profile/status`).set('online');
-      await new Promise<void>(resolve => setTimeout(resolve, 1000));
-      await roomRef.transaction(room => {
-        if (
-          !room ||
-          room.status !== 'rejected' ||
-          room.currentCallId !== callId
-        ) {
-          return;
-        }
-        return {
-          ...room,
-          status: 'waiting',
-          currentCallId: '',
-          male: null,
-          updatedAt: Date.now(),
-        };
-      });
-    }
-  }
-
+  await RoomService.rejectCall(femaleUid, callId);
   await cancelIncomingCallNotification(callId);
 }
 
@@ -311,6 +276,7 @@ export async function consumePendingAcceptedCall() {
       callId: String(nativeAnswer.callId),
       femaleUid: String(nativeAnswer.femaleUid),
       action: 'accept-call' as const,
+      answerId: nativeAnswer.answerId as string | undefined,
       expiresAt: Number(nativeAnswer.expiresAt) || undefined,
       native: true,
     };
@@ -337,6 +303,7 @@ async function readStoredCallAction() {
           femaleUid: String(value.femaleUid),
           callId: String(value.callId),
           action: value.action,
+          answerId: undefined,
           expiresAt: undefined,
           native: false,
         }
@@ -364,48 +331,88 @@ export async function handleBackgroundMessage(
   if (!message.notification) await displayPushNotification(message);
 }
 
-function syncToken(token?: string) {
-  if (signingOut) return tokenQueue;
+async function getCallPushDeviceId() {
+  const saved = await AsyncStorage.getItem(CALL_PUSH_DEVICE_KEY);
+  if (saved) return saved;
+  const id = database().ref('callPushDevices').push().key;
+  if (!id) throw new Error('Unable to identify this device for notifications');
+  await AsyncStorage.setItem(CALL_PUSH_DEVICE_KEY, id);
+  return id;
+}
+
+async function removeDeviceRegistration(uid: string, deviceId: string) {
+  const user = database().ref(`users/${uid}`);
+  await Promise.all([
+    user.child(`callPushDevices/${deviceId}`).remove(),
+    user.child('fcmTokens').transaction(current => {
+      if (current === null || current?.deviceId === deviceId) return null;
+      return undefined;
+    }),
+  ]);
+}
+
+export function syncPushRegistration() {
+  if (signingOut) return Promise.resolve(false);
   const uid = auth().currentUser?.uid;
-  tokenQueue = tokenQueue
+  const result = tokenQueue
     .then(async () => {
-      if (!uid || signingOut || auth().currentUser?.uid !== uid) return;
+      if (!uid || signingOut || auth().currentUser?.uid !== uid) return false;
 
       const userSnapshot = await database().ref(`users/${uid}`).once('value');
-      if (!hasCompletedSignup(userSnapshot.val())) return;
-      if (signingOut || auth().currentUser?.uid !== uid) return;
+      const user = userSnapshot.val();
+      if (!hasCompletedSignup(user)) return false;
+      if (signingOut || auth().currentUser?.uid !== uid) return false;
 
       // Requesting permission can emit an AppState "active" event. Keep this
       // single-flight so that event cannot recursively start another prompt.
       await ensureNotificationPermissionRequested();
-      const settings = await notifee.getNotificationSettings();
-      const ref = database().ref(`users/${uid}/fcmTokens`);
+      const [settings, deviceId] = await Promise.all([
+        notifee.getNotificationSettings(),
+        getCallPushDeviceId(),
+      ]);
+      if (signingOut || auth().currentUser?.uid !== uid) return false;
       if (settings.authorizationStatus < AuthorizationStatus.AUTHORIZED) {
-        await ref.remove();
-        return;
+        await removeDeviceRegistration(uid, deviceId);
+        return false;
       }
-      const currentToken = token ?? (await messaging().getToken());
-      if (signingOut || auth().currentUser?.uid !== uid) return;
-
-      const savedToken = await ref.once('value');
-      const savedValue = savedToken.val();
+      const previous = user.callPushDevices?.[deviceId];
+      const legacy = user.fcmTokens;
+      let currentToken = await messaging().getToken();
       if (
-        savedValue?.token === currentToken &&
-        savedValue?.platform === Platform.OS
+        currentToken &&
+        [previous?.invalidToken, legacy?.invalidToken].includes(currentToken)
       ) {
-        return;
+        if (signingOut || auth().currentUser?.uid !== uid) return false;
+        await messaging().deleteToken();
+        currentToken = await messaging().getToken();
+        if ([previous?.invalidToken, legacy?.invalidToken].includes(currentToken)) {
+          return false;
+        }
       }
-
-      await ref.set({
+      if (!currentToken || signingOut || auth().currentUser?.uid !== uid) return false;
+      if (
+        previous?.token === currentToken &&
+        Date.now() - Number(previous.updatedAt) < PUSH_REGISTRATION_REFRESH_MS &&
+        (typeof legacy === 'string' || legacy?.token)
+      ) return true;
+      const registration = {
         token: currentToken,
         platform: Platform.OS,
+        deviceId,
         updatedAt: Date.now(),
+      };
+      await database().ref(`users/${uid}`).update({
+        fcmTokens: registration,
+        [`callPushDevices/${deviceId}`]: registration,
       });
+      return true;
     })
-    .catch(error =>
-      console.error('Unable to sync push notification token:', error),
-    );
-  return tokenQueue;
+    .catch(error => {
+      console.error('Unable to sync push notification token:', error);
+      return false;
+    });
+  tokenQueue = result.then(() => undefined);
+  return result;
 }
 
 export async function unregisterPushNotifications() {
@@ -413,9 +420,8 @@ export async function unregisterPushNotifications() {
   try {
     await tokenQueue;
     const uid = auth().currentUser?.uid;
-    if (uid) {
-      await database().ref(`users/${uid}/fcmTokens`).remove();
-    }
+    const deviceId = await AsyncStorage.getItem(CALL_PUSH_DEVICE_KEY);
+    if (uid && deviceId) await removeDeviceRegistration(uid, deviceId);
     await messaging().deleteToken();
   } finally {
     signingOut = false;
@@ -456,8 +462,8 @@ export function startPushNotifications() {
       console.error('Unable to handle notification action:', error),
     );
   });
-  const unsubscribeToken = messaging().onTokenRefresh(token => {
-    syncToken(token);
+  const unsubscribeToken = messaging().onTokenRefresh(() => {
+    syncPushRegistration();
   });
   let profileRef: FirebaseDatabaseTypes.Reference | undefined;
   let profileListener:
@@ -482,19 +488,19 @@ export function startPushNotifications() {
       // The listener watches the full user record, including fcmTokens. Only
       // sync on the transition to a completed account so our own token write
       // cannot trigger another write indefinitely.
-      if (nextAccountReady && !accountReady) syncToken();
+      if (nextAccountReady && !accountReady) syncPushRegistration();
       accountReady = nextAccountReady;
     };
     profileRef.on('value', profileListener);
   });
   const appState = AppState.addEventListener('change', state => {
-    if (state === 'active') syncToken();
+    if (state === 'active') syncPushRegistration();
   });
 
   (async () => {
     await createNotificationChannel();
     await configureIncomingCallActions();
-    if (active) await syncToken();
+    if (active) await syncPushRegistration();
   })().catch(error =>
     console.error('Unable to initialize push notifications:', error),
   );

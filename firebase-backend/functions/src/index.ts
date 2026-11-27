@@ -35,6 +35,7 @@ import {
 } from './expertCompensation';
 import { closeVerifiedCall, endVerifiedCallRoom, isDatabaseKey } from './staleCalls';
 import { endCallForAdmin } from './adminCalls';
+import { sendIncomingCallToDevices } from './callPushDevices';
 import { generateLegacyAgoraTokens } from './legacyAgora';
 import {
   callIdIsValid, chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
@@ -233,23 +234,22 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
         room.female?.uid !== femaleUid ||
         room.status !== 'calling'
       ) return undefined;
-      return { ...room, status: 'ringing', ringExpiresAt: now + INCOMING_CALL_RING_MS, updatedAt: now };
+      return {
+        ...room,
+        status: 'ringing',
+        callPushStatus: 'pending',
+        ringExpiresAt: now + INCOMING_CALL_RING_MS,
+        updatedAt: now,
+      };
     });
     const room = ringing.snapshot.val();
     if (!ringing.committed || !room) {
       return res.json({ success: true, delivered: false });
     }
-    const fcmToken = await getUserFcmToken(femaleUid);
-    if (!fcmToken) {
-      return res.status(200).json({ success: true, delivered: false });
-    }
-
-    const ttl = room.ringExpiresAt - Date.now();
-    if (ttl <= 0) return res.json({ success: true, delivered: false });
     const callerName = String(room.male.name || 'Someone').trim().slice(0, 100) || 'Someone';
     // A data-only Android push lets native code post the live call immediately.
-    await admin.messaging().send({
-      token: fcmToken,
+    const userRef = admin.database().ref(`${FIREBASE_DATA_ROOT}/users/${femaleUid}`);
+    const sent = await sendIncomingCallToDevices(userRef, {
       data: {
         type: 'incoming_call',
         femaleUid,
@@ -257,9 +257,10 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
         callerName,
         expiresAt: String(room.ringExpiresAt),
       },
-      android: { priority: 'high', ttl },
+      android: { priority: 'high' },
       apns: {
         headers: {
+          'apns-collapse-id': callId,
           'apns-expiration': String(Math.floor(room.ringExpiresAt / 1000)),
           'apns-priority': '10',
           'apns-push-type': 'alert',
@@ -275,9 +276,17 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
           },
         },
       },
+    }, room.ringExpiresAt).catch(error => {
+      logger.error('Unable to dispatch incoming call push', { callId, error });
+      return false;
     });
 
-    return res.status(200).json({ success: true, delivered: true });
+    await roomRef.transaction(current => {
+      if (current === null) return null;
+      if (current?.currentCallId !== callId || current.status !== 'ringing') return;
+      return { ...current, callPushStatus: sent ? 'sent' : 'unavailable' };
+    });
+    return res.status(200).json({ success: true, delivered: sent });
   } catch (error) {
     logger.error('Send Call Notification Error', error);
 
@@ -828,3 +837,4 @@ app.get('/', (_req: Request, res: Response) => {
 // ============================================
 export const apiV2 = https.onRequest({ cors: true }, app);
 export const agoraRtcEvents = https.onRequest(handleAgoraRtcEvent);
+export { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';

@@ -149,13 +149,25 @@ export const updateExpertCompensation = async (req: Request, res: Response) => {
       });
     return res.json({ success: true, data: { callRatePerMinute: rate } });
   } catch (error: any) {
-    const status =
-      error?.message === 'UNAUTHENTICATED'
-        ? 401
-        : error?.message === 'FORBIDDEN'
-        ? 403
-        : 500;
-    return res.status(status).json({
+    if (
+      error?.message === 'UNAUTHENTICATED' ||
+      error?.code === 'auth/id-token-expired' ||
+      error?.code === 'auth/id-token-revoked' ||
+      error?.code === 'auth/invalid-id-token'
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: 'Sign in again to update the host earning rate.',
+      });
+    }
+    if (error?.message === 'FORBIDDEN') {
+      return res.status(403).json({
+        success: false,
+        message: 'Changing the host earning rate requires Firebase admin access.',
+      });
+    }
+    logger.error('Update expert compensation failed', error);
+    return res.status(500).json({
       success: false,
       message: 'Unable to update expert compensation',
     });

@@ -12,7 +12,6 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { scopedDatabase as database } from '../../../firebase/firebase';
 
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 
@@ -37,7 +36,8 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
   const { height } = useWindowDimensions();
   const compactLayout = height < 700;
   const data = route?.params?.user;
-  const femaleUid = data.uid;
+  const femaleUid = route?.params?.room?.female?.uid ?? data?.uid;
+  const callId = route?.params?.room?.currentCallId;
   const tamilName = String(data?.tamilName || '').trim();
   const englishName = String(data?.name || '').trim();
   const displayName = tamilName || englishName || 'N/A';
@@ -53,15 +53,15 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
   const terminalTracked = useRef(false);
 
   const [cancelling, setCancelling] = useState(false);
-  const [callPhase, setCallPhase] = useState<'calling' | 'ringing'>('calling');
+  const [callPhase, setCallPhase] = useState<'calling' | 'ringing' | 'sent' | 'unavailable'>('calling');
+  const pushUnavailable = useRef(false);
 
   useEffect(() => {
     trackCallLifecycle('OutgoingCallAttempted', {
       ...(femaleUid ? { expert_id: femaleUid } : {}),
     });
-    startOutgoingRingback();
     return stopOutgoingRingback;
-  }, []);
+  }, [femaleUid]);
 
   const cancelCall = async () => {
     if (cancelling) {
@@ -75,7 +75,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
       trackCallLifecycle('OutgoingCallCancelled', {
         ...(femaleUid ? { expert_id: femaleUid } : {}),
       });
-      await RoomService.menRejectCall(femaleUid);
+      await RoomService.menRejectCall(femaleUid, callId);
     } catch (error) {
       console.error('Unable to cancel call:', error);
       setCancelling(false);
@@ -86,14 +86,14 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
   useEffect(() => {
     callResolved.current = false;
 
-    const timeout = setTimeout(async () => {
-      const snapshot = await database().ref(`rooms/${femaleUid}`).once('value');
-      const room = snapshot.val();
-      if (['calling', 'ringing'].includes(room?.status)) {
-        timedOut.current = true;
-        await RoomService.menRejectCall(femaleUid);
-      }
-    }, UNANSWERED_CALL_TIMEOUT_MS);
+    const expire = () => {
+      timedOut.current = true;
+      RoomService.menRejectCall(femaleUid, callId).catch(error =>
+        console.warn('Unable to expire outgoing call:', error),
+      );
+    };
+    let timeout = setTimeout(expire, UNANSWERED_CALL_TIMEOUT_MS);
+    let expiresAt: number | undefined;
 
     const unsubscribe = RoomService.listenCallStatus(
       femaleUid,
@@ -122,18 +122,42 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
           }
         };
 
-        switch (room?.status) {
+        if (room.currentCallId !== callId) {
+          if (room.status === 'waiting' || room.status === 'offline' || room.currentCallId) {
+            closeCall(copy.call.timeout, 'This call is no longer available.');
+          }
+          return;
+        }
+
+        switch (room.status) {
           case 'calling':
             setCallPhase('calling');
             break;
 
           case 'ringing':
+            if (room.ringExpiresAt && room.ringExpiresAt !== expiresAt && !timedOut.current) {
+              expiresAt = room.ringExpiresAt;
+              clearTimeout(timeout);
+              timeout = setTimeout(expire, Math.min(
+                UNANSWERED_CALL_TIMEOUT_MS,
+                Math.max(0, expiresAt - Date.now()),
+              ));
+            }
+            pushUnavailable.current = room.callPushStatus === 'unavailable';
+            if (room.alertedCallId !== callId) {
+              setCallPhase(
+                room.callPushStatus === 'sent' ? 'sent' :
+                  pushUnavailable.current ? 'unavailable' : 'calling',
+              );
+              break;
+            }
             if (!ringingTracked.current) {
               ringingTracked.current = true;
               trackCallLifecycle('OutgoingCallRinging', {
                 ...(femaleUid ? { expert_id: femaleUid } : {}),
               });
             }
+            startOutgoingRingback();
             setCallPhase('ringing');
             break;
 
@@ -151,7 +175,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
               tamilName,
               expertGender: data?.gender,
               avatarId: data?.avatarId,
-              femaleUid: data?.uid,
+              femaleUid,
               callRatePerMinute: room?.callRatePerMinute,
               callId: room?.currentCallId,
               channelName: room?.agora?.channelName,
@@ -182,7 +206,9 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
             timedOut.current
               ? closeCall(
                   copy.call.timeout,
-                  'This host did not answer. Try another available host.',
+                  pushUnavailable.current && !ringingTracked.current
+                    ? 'We couldn’t notify this host. Try another available host.'
+                    : 'This host did not answer. Try another available host.',
                 )
               : closeCall();
             break;
@@ -207,6 +233,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
       unsubscribe();
     };
   }, [
+    callId,
     data?.avatarId,
     data?.gender,
     data?.name,
@@ -357,9 +384,10 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
           </TouchableOpacity>
 
           <Text style={styles.callingText}>
-            {callPhase === 'ringing'
-              ? 'Waiting for an answer'
-              : 'Contacting host'}
+            {callPhase === 'ringing' ? 'Waiting for an answer' :
+              callPhase === 'sent' ? 'Waiting for the host’s device' :
+              callPhase === 'unavailable' ? 'Waiting for the host to open Speakly' :
+              'Contacting host'}
           </Text>
         </View>
       </View>

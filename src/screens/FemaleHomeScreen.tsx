@@ -21,6 +21,7 @@ import notifee, { AuthorizationStatus } from '@notifee/react-native';
 
 import { getUserAvatar } from '../constants/constants';
 import RoomService from '../firebase/RoomService';
+import { syncPushRegistration } from '../notifications/pushNotifications';
 import { useActiveCall } from '../hooks/ActiveCallContext';
 import { useUser } from '../hooks/UserContext';
 import {
@@ -216,11 +217,21 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
         }
         if (!(await ensureFullScreenCallPermission())) return;
       }
+      if (!(await syncPushRegistration())) {
+        Alert.alert(
+          'Call notifications unavailable',
+          'Enable notifications and check your connection, then try going online again.',
+        );
+        return;
+      }
       await RoomService.goOnline();
       navigation.navigate('OnlineRoom');
     } catch (error) {
       console.log('Unable to go online:', error);
-      Alert.alert('Unable to Go Online', 'Please try again in a moment.');
+      Alert.alert(
+        'Unable to Go Online',
+        error instanceof Error ? error.message : 'Please try again in a moment.',
+      );
     } finally {
       setGoingOnline(false);
     }

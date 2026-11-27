@@ -145,7 +145,12 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
     trackCallLifecycle('IncomingCallAccepted', {
       ...(incomingRoom?.roomId ? { call_id: incomingRoom.roomId } : {}),
     });
-    await RoomService.acceptCall(myUid);
+    const accepted = await RoomService.acceptCall(myUid, incomingRoom.currentCallId).catch(error => {
+      console.warn('Unable to accept incoming call:', error);
+      Alert.alert('Unable to Join Call', 'Please try again.');
+      return null;
+    });
+    if (!accepted) return;
     isJoiningCall.current = true;
     navigation.replace('Call', {
       gender: 'female',
@@ -162,13 +167,14 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
   };
 
   const declineCall = async () => {
+    if (!incomingRoom) return;
     setShowIncoming(false);
     trackCallLifecycle('IncomingCallDeclined', {
       ...(incomingRoom?.roomId ? { call_id: incomingRoom.roomId } : {}),
     });
 
     try {
-      await RoomService.rejectCall(myUid);
+      await RoomService.rejectCall(myUid, incomingRoom.currentCallId);
     } catch (e) {
       console.log('goOffline ->', e);
 

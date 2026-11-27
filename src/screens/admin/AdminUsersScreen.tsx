@@ -342,6 +342,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   const [expertHistoryRefreshKey, setExpertHistoryRefreshKey] = useState(0);
   const [searching, setSearching] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savedExpertRate, setSavedExpertRate] = useState('');
   const [reviewingUid, setReviewingUid] = useState('');
   const [applications, setApplications] = useState<ExpertApplication[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
@@ -871,19 +872,20 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   const selectUser = async (item: UserRecord) => {
     const uid = String(item.uid || '');
     if (!uid) return setError('This record has no valid user ID.');
-    let expertRate = DEFAULT_EXPERT_CALL_RATE_PER_MINUTE;
+    let expertRate = '';
     if (item.isExpert === true) {
       try {
         const compensation = await fetchExpertCompensationForAdmin(uid);
         const configuredRate = Number(compensation.data.callRatePerMinute);
         if (Number.isFinite(configuredRate) && configuredRate > 0) {
-          expertRate = configuredRate;
+          expertRate = String(configuredRate);
         }
       } catch (loadError) {
         console.warn('Unable to load expert compensation rate:', loadError);
       }
     }
     setSelectedUid(uid);
+    setSavedExpertRate(expertRate);
     const currentStatus = String(item.profile?.status ?? '').toLowerCase();
     setEditingUser({
       gender: String(item.profile?.gender ?? ''),
@@ -900,7 +902,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
       avatarId: String(item.profile?.avatarId ?? ''),
       balance: String(item.wallet?.balance ?? ''),
       callRatePerMinute: String(item.profile?.price ?? CALL_RATE_PER_MINUTE),
-      expertCallRatePerMinute: String(expertRate),
+      expertCallRatePerMinute: expertRate,
     });
     setError('');
   };
@@ -966,6 +968,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
 
   const saveUser = async () => {
     if (!selectedUid || !editingUser || saving) return;
+    let profileSaved = false;
     try {
       setSaving(true);
       setError('');
@@ -987,11 +990,14 @@ export const AdminUsersScreen = ({ navigation }: any) => {
       if (!Number.isFinite(callRatePerMinute) || callRatePerMinute <= 0) {
         throw new Error('Call rate must be greater than zero.');
       }
-      const expertCallRatePerMinute = Number(
-        editingUser.expertCallRatePerMinute.trim(),
-      );
-      if (
+      const expertRateText = editingUser.expertCallRatePerMinute.trim();
+      const expertCallRatePerMinute = Number(expertRateText);
+      const expertRateChanged =
         editingUser.isExpert &&
+        expertRateText !== savedExpertRate &&
+        (!savedExpertRate || expertCallRatePerMinute !== Number(savedExpertRate));
+      if (
+        expertRateChanged &&
         (!Number.isFinite(expertCallRatePerMinute) ||
           expertCallRatePerMinute <= 0)
       ) {
@@ -1007,7 +1013,9 @@ export const AdminUsersScreen = ({ navigation }: any) => {
         birthYear,
         balance: String(balance),
         callRatePerMinute: String(callRatePerMinute),
-        expertCallRatePerMinute: String(expertCallRatePerMinute),
+        expertCallRatePerMinute: expertRateChanged
+          ? String(expertCallRatePerMinute)
+          : savedExpertRate,
         avatarId: String(avatarId),
       };
       await database()
@@ -1026,16 +1034,21 @@ export const AdminUsersScreen = ({ navigation }: any) => {
             editingUser.voiceVerified,
           [`users/${selectedUid}/wallet/balance`]: balance,
         });
-      if (editingUser.isExpert) {
-        await saveExpertCompensation(selectedUid, expertCallRatePerMinute);
-      }
+      profileSaved = true;
       updateLocalUser(selectedUid, normalized);
       setEditingUser(normalized);
+      if (expertRateChanged) {
+        await saveExpertCompensation(selectedUid, expertCallRatePerMinute);
+        setSavedExpertRate(normalized.expertCallRatePerMinute);
+      }
       Alert.alert('Saved', 'The user was updated successfully.');
     } catch (saveError: any) {
       const message = readableError(saveError, 'Unable to update this user.');
       setError(message);
-      Alert.alert('Update Failed', message);
+      Alert.alert(
+        profileSaved ? 'Profile Saved' : 'Update Failed',
+        profileSaved ? `Host earning rate was not saved. ${message}` : message,
+      );
     } finally {
       setSaving(false);
     }
@@ -1824,13 +1837,13 @@ export const AdminUsersScreen = ({ navigation }: any) => {
                         )
                       }
                       style={styles.input}
-                      placeholder={String(DEFAULT_EXPERT_CALL_RATE_PER_MINUTE)}
+                      placeholder="Enter a new rate"
                       placeholderTextColor={Colors.placeholder}
                       keyboardType="decimal-pad"
                     />
                     <Text style={styles.switchHelp}>
-                      Private payout rate. Only the host and administrators can
-                      see it.
+                      The default earning rate is ₹
+                      {DEFAULT_EXPERT_CALL_RATE_PER_MINUTE} per minute.
                     </Text>
                   </>
                 )}

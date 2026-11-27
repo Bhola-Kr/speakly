@@ -88,6 +88,9 @@ export interface Room {
   updatedAt: number;
   callRequestedAt?: number | null;
   ringExpiresAt?: number | null;
+  callPushStatus?: 'pending' | 'sent' | 'unavailable' | null;
+  alertedCallId?: string | null;
+  answerId?: string | null;
   callStartedAt?: number | null;
   chargedAmount?: number | null;
   billingUpdatedAt?: number | null;
@@ -274,12 +277,22 @@ class RoomService {
     await this.armOfflineOnDisconnect(firebaseUser.uid);
 
     const updates: Record<string, any> = {
-      [`rooms/${firebaseUser.uid}`]: room,
       [`users/${firebaseUser.uid}/profile/status`]: 'online',
       [`users/${firebaseUser.uid}/settings/voiceCallsEnabled`]: true,
     };
 
     try {
+      const result = await database().ref(`rooms/${firebaseUser.uid}`).transaction(current => {
+        if (
+          current &&
+          (['calling', 'ringing', 'accepted', 'active'].includes(current.status) ||
+            (current.status === 'ended' && current.callSettled === false))
+        ) return;
+        return room;
+      }, undefined, false);
+      if (!result.committed) {
+        throw new Error('There is already a call in progress on this account.');
+      }
       await database().ref().update(updates);
       await AsyncStorage.setItem(FEMALE_AVAILABILITY_KEY, 'true');
       await this.logExpertActivity(firebaseUser.uid, 'online').catch(error =>
@@ -371,18 +384,19 @@ class RoomService {
   }
 
   async callFemale(femaleUid: string) {
+    if (!femaleUid) throw new Error('This host is unavailable.');
     const firebaseUser = this.getCurrentUser();
-    const blocked = await this.isBlocked(femaleUid, firebaseUser.uid);
-    if (blocked) {
-      throw new Error('You are blocked by this user.');
-    }
-    const male = await this.getUser(firebaseUser.uid);
     const roomRef = database().ref(`rooms/${femaleUid}`);
 
     // Load the server room before starting the transaction. On a male user's
     // first call attempt, RTDB can otherwise invoke the transaction callback
     // with a cold-cache null even though the room already exists.
-    const initialRoomSnapshot = await roomRef.once('value');
+    const [blocked, male, initialRoomSnapshot] = await Promise.all([
+      this.isBlocked(femaleUid, firebaseUser.uid),
+      this.getUser(firebaseUser.uid),
+      roomRef.once('value'),
+    ]);
+    if (blocked) throw new Error('You are blocked by this user.');
     if (!initialRoomSnapshot.exists()) {
       throw new Error('This user is currently offline.');
     }
@@ -403,13 +417,16 @@ class RoomService {
         female: { uid: verified.hostRtcUid, token: '' },
       };
     } else {
-      const host = await this.getUser(femaleUid);
-      callRatePerMinute = normalizeCallRate(host.profile?.price);
       if (Number(male.wallet?.balance || 0) < MIN_CALL_BALANCE) {
         throw new Error('Insufficient wallet balance');
       }
       const channelName = legacyCallChannel(callId);
-      agora = await Api.generateLegacyAgoraTokens(channelName);
+      const [host, tokens] = await Promise.all([
+        this.getUser(femaleUid),
+        Api.generateLegacyAgoraTokens(channelName),
+      ]);
+      callRatePerMinute = normalizeCallRate(host.profile?.price);
+      agora = tokens;
       if (agora.channelName !== channelName) {
         throw new Error('Unable to initialize the call.');
       }
@@ -452,6 +469,9 @@ class RoomService {
       room.currentCallId = callId;
       room.callRequestedAt = Date.now();
       room.ringExpiresAt = null;
+      room.callPushStatus = 'pending';
+      room.alertedCallId = null;
+      room.answerId = null;
       room.callStartedAt = null;
       room.chargedAmount = 0;
       room.billingUpdatedAt = null;
@@ -513,7 +533,7 @@ class RoomService {
       callerName: String(male?.profile?.name || 'Someone'),
     })
       .then(response => {
-        if (!response?.success || response.delivered === false) return;
+        if (!response?.success) return;
         return roomRef.transaction(room => {
           if (room === null) return null;
           if (
@@ -523,12 +543,24 @@ class RoomService {
           ) {
             return;
           }
-          return { ...room, status: 'ringing', updatedAt: Date.now() };
+          return {
+            ...room,
+            status: 'ringing',
+            callPushStatus: response.delivered === false ? 'unavailable' : 'sent',
+            updatedAt: Date.now(),
+          };
         });
       })
-      .catch(error =>
-        console.warn('Unable to send incoming call push:', error),
-      );
+      .catch(error => {
+        console.warn('Unable to request incoming call push:', error);
+        return roomRef.transaction(room => {
+          if (room?.currentCallId !== callId || room.status !== 'calling') return;
+          // Keep the in-app room listener available when the push request fails.
+          return { ...room, status: 'ringing', callPushStatus: 'unavailable' };
+        }).catch(updateError =>
+          console.warn('Unable to record call push failure:', updateError),
+        );
+      });
     return claimedRoom;
   }
 
@@ -558,36 +590,71 @@ class RoomService {
     return () => ref.off('value', listener);
   }
 
-  async acceptCall(femaleUid: string) {
-    const firebaseUser = this.getCurrentUser();
-    const updates: Record<string, any> = {
-      [`rooms/${femaleUid}/status`]: 'accepted',
-      [`rooms/${femaleUid}/updatedAt`]: Date.now(),
-      [`users/${firebaseUser.uid}/profile/status`]: 'busy',
-    };
-
-    await database().ref().update(updates);
+  private async respondToIncomingCall(
+    femaleUid: string,
+    callId: string,
+    status: 'accepted' | 'rejected',
+  ) {
+    if (!callId || this.getCurrentUser().uid !== femaleUid) return null;
+    const result = await database().ref(`rooms/${femaleUid}`).transaction(room => {
+      if (room === null) return null;
+      if (
+        room.currentCallId !== callId ||
+        room.female?.uid !== femaleUid ||
+        !['calling', 'ringing'].includes(room.status) ||
+        (room.ringExpiresAt && room.ringExpiresAt <= Date.now())
+      ) return;
+      return {
+        ...room,
+        status,
+        updatedAt: firebaseDatabase.ServerValue.TIMESTAMP,
+      };
+    }, undefined, false);
+    const room = result.snapshot.val() as Room | null;
+    return result.committed && room?.status === status ? room : null;
   }
 
-  async rejectCall(femaleUid: string) {
-    const firebaseUser = this.getCurrentUser();
-
-    const updates: Record<string, any> = {
-      [`rooms/${femaleUid}/status`]: 'rejected',
-      [`rooms/${femaleUid}/updatedAt`]: Date.now(),
-      [`users/${firebaseUser.uid}/profile/status`]: 'online',
-    };
-
-    await database().ref().update(updates);
-    this.scheduleRoomReset(femaleUid, 'rejected');
+  async acceptCall(femaleUid: string, callId: string) {
+    const room = await this.respondToIncomingCall(femaleUid, callId, 'accepted');
+    if (room) {
+      database().ref(`users/${femaleUid}/profile/status`).set('busy').catch(error =>
+        console.warn('Unable to mark host busy:', error),
+      );
+    }
+    return room;
   }
 
-  async menRejectCall(femaleUid: string) {
+  async rejectCall(femaleUid: string, callId: string) {
+    const room = await this.respondToIncomingCall(femaleUid, callId, 'rejected');
+    if (room) this.scheduleRoomReset(femaleUid, 'rejected', callId);
+  }
+
+  async markCallAlerted(femaleUid: string, callId: string) {
+    if (this.getCurrentUser().uid !== femaleUid) return;
+    await database().ref(`rooms/${femaleUid}`).transaction(room => {
+      if (room === null) return null;
+      if (
+        room?.currentCallId !== callId ||
+        room.status !== 'ringing' ||
+        room.alertedCallId === callId ||
+        (room.ringExpiresAt && room.ringExpiresAt <= Date.now())
+      ) return;
+      return { ...room, alertedCallId: callId };
+    }, undefined, false);
+  }
+
+  async menRejectCall(femaleUid: string, callId: string) {
+    if (!callId) return;
+    const callerUid = this.getCurrentUser().uid;
     const roomRef = database().ref(`rooms/${femaleUid}`);
 
     const transaction = await roomRef.transaction(room => {
       if (room === null) return null;
-      if (!room || !['calling', 'ringing'].includes(room.status)) {
+      if (
+        room?.currentCallId !== callId ||
+        room.male?.uid !== callerUid ||
+        !['calling', 'ringing'].includes(room.status)
+      ) {
         return;
       }
 
@@ -600,8 +667,7 @@ class RoomService {
 
     const room = transaction.snapshot.val() as Room | null;
     if (transaction.committed && room) {
-      const callId = room.currentCallId;
-      this.scheduleRoomReset(femaleUid, 'men_rejected');
+      this.scheduleRoomReset(femaleUid, 'men_rejected', callId);
       if (room.agora?.channelName === legacyCallChannel(callId)) {
         await this.saveLegacyCallHistory(room, Date.now());
       } else if (callId) {

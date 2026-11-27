@@ -19,11 +19,7 @@ export const notifyAllUsersWhenExpertOnline = onValueWritten(
     const hostUid = String(event.params.hostUid || '');
     const previousStatus = event.data.before.val();
     const nextStatus = event.data.after.val();
-    if (
-      !hostUid ||
-      nextStatus !== 'online' ||
-      ['online', 'busy', 'active'].includes(previousStatus)
-    ) {
+    if (!hostUid || previousStatus !== 'offline' || nextStatus !== 'online') {
       return;
     }
 
@@ -71,15 +67,24 @@ export const notifyAllUsersWhenExpertOnline = onValueWritten(
       .ref(`${DATA_ROOT}/users`)
       .once('value');
     const tokens = new Set<string>();
+    const hostTokens = new Set<string>();
     usersSnapshot.forEach(userSnapshot => {
-      if (userSnapshot.key === hostUid) return;
       const tokenData = userSnapshot.child('fcmTokens').val();
       const token =
         typeof tokenData === 'string' ? tokenData : tokenData?.token;
-      if (typeof token === 'string' && token.trim()) tokens.add(token.trim());
+      const normalizedToken = typeof token === 'string' ? token.trim() : '';
+      if (!normalizedToken) return;
+      if (
+        userSnapshot.key === hostUid ||
+        userSnapshot.child('isExpert').val() === true
+      ) {
+        hostTokens.add(normalizedToken);
+      } else {
+        tokens.add(normalizedToken);
+      }
     });
 
-    const tokenList = [...tokens];
+    const tokenList = [...tokens].filter(token => !hostTokens.has(token));
     for (let offset = 0; offset < tokenList.length; offset += 500) {
       const result = await admin.messaging().sendEachForMulticast({
         tokens: tokenList.slice(offset, offset + 500),

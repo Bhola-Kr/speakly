@@ -27,6 +27,7 @@ import com.google.firebase.database.MutableData
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.Transaction
 import com.google.firebase.database.ValueEventListener
+import java.util.UUID
 
 internal data class IncomingCall(
     val id: String,
@@ -101,7 +102,11 @@ internal object IncomingCallNotifications {
     if (!manager(context).areNotificationsEnabled()) return
     startWatching(context.applicationContext, call)
     try {
-      post(context, call)
+      if (post(context, call)) {
+        markAlerted(call)
+      } else {
+        dismiss(context, call.id, resolved = false)
+      }
     } catch (error: RuntimeException) {
       Log.w("IncomingCall", "Unable to post incoming call", error)
       dismiss(context, call.id)
@@ -120,6 +125,25 @@ internal object IncomingCallNotifications {
 
   private fun canRing(call: IncomingCall) =
       call.expiresAt > System.currentTimeMillis() && resolvedId != call.id && accountMatches(call)
+
+  private fun markAlerted(call: IncomingCall) {
+    room(call).runTransaction(object : Transaction.Handler {
+      override fun doTransaction(current: MutableData): Transaction.Result {
+        if (current.value == null) return Transaction.success(current)
+        if (!accountMatches(call) ||
+            current.child("currentCallId").getValue(String::class.java) != call.id ||
+            current.child("status").getValue(String::class.java) != "ringing" ||
+            current.child("alertedCallId").getValue(String::class.java) == call.id ||
+            System.currentTimeMillis() >= call.expiresAt) return Transaction.abort()
+        current.child("alertedCallId").value = call.id
+        return Transaction.success(current)
+      }
+
+      override fun onComplete(error: DatabaseError?, committed: Boolean, snapshot: DataSnapshot?) {
+        if (error != null) Log.w("IncomingCall", "Unable to confirm call notification", error.toException())
+      }
+    }, false)
+  }
 
   private fun startWatching(context: Context, call: IncomingCall) {
     ringing?.let { dismiss(context, it.call.id) }
@@ -181,18 +205,20 @@ internal object IncomingCallNotifications {
     val target = room(call)
     val incomingStatuses = setOf("ringing", "calling")
     if (answer) {
+      val answerId = UUID.randomUUID().toString()
       val result = TaskCompletionSource<DataSnapshot?>()
       accepting = call.id to result
       context.getSharedPreferences("incoming_call_action", Context.MODE_PRIVATE)
           .edit()
           .putString("callId", call.id)
           .putString("femaleUid", call.hostUid)
+          .putString("answerId", answerId)
           .putLong("createdAt", System.currentTimeMillis())
           .putLong("expiresAt", call.expiresAt)
           .apply()
       val timeout = Runnable { result.trySetResult(null) }
       handler.postDelayed(timeout, ANSWER_TIMEOUT_MS)
-      changeRoomStatus(target, call.id, incomingStatuses, "accepted", call.expiresAt) {
+      changeRoomStatus(target, call.id, incomingStatuses, "accepted", call.expiresAt, answerId) {
         handler.removeCallbacks(timeout)
         if (!result.trySetResult(it) && it != null) {
           rejectCall(target, call.id, setOf("accepted"))
@@ -221,6 +247,7 @@ internal object IncomingCallNotifications {
       statuses: Set<String>,
       status: String,
       expiresAt: Long = Long.MAX_VALUE,
+      answerId: String? = null,
       onComplete: (DataSnapshot?) -> Unit = {},
   ) {
     room.runTransaction(object : Transaction.Handler {
@@ -232,6 +259,7 @@ internal object IncomingCallNotifications {
             current.child("status").getValue(String::class.java) !in statuses ||
             System.currentTimeMillis() >= expiresAt) return Transaction.abort()
         current.child("status").value = status
+        current.child("answerId").value = answerId
         current.child("updatedAt").value = ServerValue.TIMESTAMP
         if (status == "waiting") {
           current.child("currentCallId").value = ""
@@ -251,7 +279,12 @@ internal object IncomingCallNotifications {
     }, false)
   }
 
-  data class PendingAnswer(val callId: String, val hostUid: String, val expiresAt: Long)
+  data class PendingAnswer(
+      val callId: String,
+      val hostUid: String,
+      val expiresAt: Long,
+      val answerId: String?,
+  )
 
   @Synchronized
   fun pendingAnswer(context: Context): PendingAnswer? {
@@ -263,7 +296,7 @@ internal object IncomingCallNotifications {
     }
     val uid = prefs.getString("femaleUid", null) ?: return null
     if (signedInUid() != uid) return null
-    return PendingAnswer(callId, uid, prefs.getLong("expiresAt", 0))
+    return PendingAnswer(callId, uid, prefs.getLong("expiresAt", 0), prefs.getString("answerId", null))
   }
 
   @Synchronized
@@ -297,7 +330,7 @@ internal object IncomingCallNotifications {
   }
 
   @Suppress("DEPRECATION")
-  private fun post(context: Context, call: IncomingCall) {
+  private fun post(context: Context, call: IncomingCall): Boolean {
     val manager = manager(context)
     val ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -310,6 +343,9 @@ internal object IncomingCallNotifications {
           .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
           .build())
       manager.createNotificationChannel(channel)
+      if (manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+        return false
+      }
     }
     val show = activityIntent(context, call, SHOW)
     val answer = activityIntent(context, call, ANSWER)
@@ -340,6 +376,7 @@ internal object IncomingCallNotifications {
     val notification = builder.build()
     notification.flags = notification.flags or Notification.FLAG_INSISTENT
     manager.notify(tag(call.id), NOTIFICATION_ID, notification)
+    return true
   }
 
   @Suppress("DEPRECATION")

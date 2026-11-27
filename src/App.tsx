@@ -396,6 +396,14 @@ Thank you.`);
           pendingAction?.callId === room.currentCallId ? null : room,
         );
         if (AppState.currentState === 'active') {
+          if (
+            room.alertedCallId !== room.currentCallId &&
+            pendingAction?.callId !== room.currentCallId
+          ) {
+            RoomService.markCallAlerted(femaleUid, room.currentCallId).catch(error =>
+              console.warn('Unable to confirm incoming call alert:', error),
+            );
+          }
           if (Platform.OS === 'android') {
             NativeModules.CallNotification?.stopIncomingCallRingtone?.().catch(
               (error: unknown) =>
@@ -447,8 +455,8 @@ Thank you.`);
   const acceptIncomingCall = React.useCallback(async () => {
     if (!incomingRoom || !femaleUid) return;
     try {
-      await RoomService.acceptCall(femaleUid);
-      const room = incomingRoom;
+      const room = await RoomService.acceptCall(femaleUid, incomingRoom.currentCallId);
+      if (!room) return;
       setIncomingRoom(null);
       cancelIncomingCallNotification(room.currentCallId).catch(error =>
         console.warn('Unable to clear accepted-call notification:', error),
@@ -473,13 +481,11 @@ Thank you.`);
   }, [femaleUid, incomingRoom]);
 
   const declineIncomingCall = React.useCallback(async () => {
-    if (!femaleUid) return;
+    if (!femaleUid || !incomingRoom?.currentCallId) return;
     try {
-      if (incomingRoom?.currentCallId) {
-        await cancelIncomingCallNotification(incomingRoom.currentCallId);
-      }
+      await cancelIncomingCallNotification(incomingRoom.currentCallId);
       setIncomingRoom(null);
-      await RoomService.rejectCall(femaleUid);
+      await RoomService.rejectCall(femaleUid, incomingRoom.currentCallId);
     } catch {
       Alert.alert('Unable to Decline Call', 'Please try again.');
     }
@@ -505,60 +511,20 @@ Thank you.`);
         Alert.alert('Unable to answer', 'The call ended or could not connect.');
         return;
       }
-      const roomRef = databaseRef(`rooms/${hostUid}`);
-      const hasExpired = () =>
-        pending.expiresAt !== undefined && pending.expiresAt <= Date.now();
-      let room =
-        answer?.room ?? ((await roomRef.once('value')).val() as Room | null);
-      if (
-        !room ||
-        !['calling', 'ringing', 'accepted'].includes(room.status) ||
-        room.currentCallId !== pending.callId ||
-        room.female?.uid !== hostUid
-      ) {
+      if (pending.action === 'reject-call') {
+        await RoomService.rejectCall(hostUid, pending.callId);
         await clearPendingAcceptedCall(pending.callId);
-        NativeModules.CallNotification?.dismissCallWindow?.();
+        setIncomingRoom(null);
         return;
       }
-      if (room.status === 'ringing' || room.status === 'calling') {
-        if (hasExpired()) {
-          await clearPendingAcceptedCall(pending.callId);
-          NativeModules.CallNotification?.dismissCallWindow?.();
-          return;
-        }
-        if (pending.action === 'reject-call') {
-          await roomRef.transaction(current => {
-            if (
-              !current ||
-              current.currentCallId !== pending.callId ||
-              !['calling', 'ringing'].includes(current.status)
-            )
-              return;
-            return { ...current, status: 'rejected', updatedAt: Date.now() };
-          });
-          await clearPendingAcceptedCall(pending.callId);
-          setIncomingRoom(null);
-          return;
-        }
-        const initialRoom = room;
-        let firstInvocation = true;
-        const result = await roomRef.transaction(
-          current => {
-            const value = current || (firstInvocation ? initialRoom : null);
-            firstInvocation = false;
-            if (!value) return;
-            if (
-              value.currentCallId !== pending.callId ||
-              value.female?.uid !== hostUid ||
-              !['calling', 'ringing', 'accepted'].includes(value.status) ||
-              (value.status !== 'accepted' && hasExpired())
-            )
-              return;
-            return { ...value, status: 'accepted', updatedAt: Date.now() };
-          },
-        );
-        if (!result.committed) return;
-        room = result.snapshot.val() as Room;
+      const roomRef = databaseRef(`rooms/${hostUid}`);
+      let room = answer?.room;
+      if (!room && pending.answerId) {
+        const persisted = (await roomRef.once('value')).val() as Room | null;
+        if (persisted?.answerId === pending.answerId) room = persisted;
+      }
+      if (!room && (!pending.expiresAt || pending.expiresAt > Date.now())) {
+        room = (await RoomService.acceptCall(hostUid, pending.callId)) ?? undefined;
       }
       if (
         !room ||

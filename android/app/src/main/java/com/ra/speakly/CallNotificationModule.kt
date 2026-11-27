@@ -81,6 +81,7 @@ class CallNotificationModule(
         putString("callId", it.callId)
         putString("femaleUid", it.hostUid)
         putString("action", "accept-call")
+        putString("answerId", it.answerId)
         putDouble("expiresAt", it.expiresAt.toDouble())
       }
     })
