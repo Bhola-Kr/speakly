@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -29,8 +31,90 @@ class CallNotificationModule(
   private var incomingRingtone: Ringtone? = null
   private val mainHandler = Handler(Looper.getMainLooper())
   private val ringtoneTimeout = Runnable { stopRingtone() }
+  private var fullScreenSettingsPromise: Promise? = null
+  private var leftForFullScreenSettings = false
+  private val settingsListener = object : LifecycleEventListener {
+    override fun onHostPause() {
+      leftForFullScreenSettings = fullScreenSettingsPromise != null
+    }
+
+    override fun onHostResume() {
+      if (leftForFullScreenSettings) settleFullScreenSettings(hasFullScreenCallAccess())
+    }
+
+    override fun onHostDestroy() {
+      settleFullScreenSettings(false)
+    }
+  }
+
+  private fun settleFullScreenSettings(granted: Boolean) {
+    leftForFullScreenSettings = false
+    val promise = fullScreenSettingsPromise
+    fullScreenSettingsPromise = null
+    promise?.resolve(granted)
+  }
+
+  init {
+    reactContext.addLifecycleEventListener(settingsListener)
+  }
 
   override fun getName() = "CallNotification"
+
+  @ReactMethod
+  fun showIncomingCall(callId: String, callerName: String, femaleUid: String, expiresAt: Double, promise: Promise) {
+    val call = IncomingCall.create(callId, femaleUid, callerName, expiresAt.toLong())
+    if (call != null) IncomingCallNotifications.show(reactContext, call)
+    promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun cancelIncomingCall(callId: String, resolved: Boolean, promise: Promise) {
+    IncomingCallNotifications.dismiss(reactContext, callId, resolved)
+    promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun getPendingCallAction(promise: Promise) {
+    val answer = IncomingCallNotifications.pendingAnswer(reactContext)
+    promise.resolve(answer?.let {
+      Arguments.createMap().apply {
+        putString("callId", it.callId)
+        putString("femaleUid", it.hostUid)
+        putString("action", "accept-call")
+        putDouble("expiresAt", it.expiresAt.toDouble())
+      }
+    })
+  }
+
+  @ReactMethod
+  fun awaitNativeCallAnswer(callId: String, promise: Promise) {
+    val waiting = IncomingCallNotifications.awaitAnswer(callId) { snapshot ->
+      val result = Arguments.createMap()
+      @Suppress("UNCHECKED_CAST")
+      val room = snapshot?.value as? Map<String, Any?>
+      if (room != null) result.putMap("room", Arguments.makeNativeMap(room))
+      promise.resolve(result)
+    }
+    if (!waiting) promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun clearPendingCallAction(callId: String, promise: Promise) {
+    IncomingCallNotifications.clearAnswer(reactContext, callId)
+    promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun dismissCallWindow() {
+    val activity = reactContext.currentActivity as? MainActivity ?: return
+    activity.runOnUiThread { activity.showCallOverLockScreen(false) }
+  }
+
+  @ReactMethod
+  fun retainCallWindow(callId: String) {
+    val activity = reactContext.currentActivity as? MainActivity ?: return
+    activity.runOnUiThread { activity.retainCallWindow(callId) }
+  }
 
   @ReactMethod
   fun prepareIncomingCallChannel(promise: Promise) {
@@ -114,32 +198,45 @@ class CallNotificationModule(
   }
 
   @ReactMethod
-  fun canUseFullScreenIntent(promise: Promise) {
-    if (Build.VERSION.SDK_INT < 34) {
-      promise.resolve(true)
-      return
-    }
-    val manager =
-        reactContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    promise.resolve(manager.canUseFullScreenIntent())
-  }
+  fun canUseFullScreenIntent(promise: Promise) = promise.resolve(hasFullScreenCallAccess())
+
+  private fun hasFullScreenCallAccess() =
+      Build.VERSION.SDK_INT < 34 ||
+          reactContext.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
 
   @ReactMethod
   fun openFullScreenIntentSettings(promise: Promise) {
-    try {
-      if (Build.VERSION.SDK_INT < 34) {
-        promise.resolve(true)
-        return
-      }
-      val intent =
-          Intent(
-              Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-              Uri.parse("package:${reactContext.packageName}"),
-          ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      reactContext.startActivity(intent)
+    if (hasFullScreenCallAccess()) {
       promise.resolve(true)
-    } catch (error: Exception) {
-      promise.reject("CALL_PERMISSION_SETTINGS_ERROR", error)
+      return
     }
+    val activity = reactContext.currentActivity
+    if (activity == null) {
+      promise.reject("CALL_PERMISSION_SETTINGS_ERROR", "Open the app to allow full-screen calls.")
+      return
+    }
+    activity.runOnUiThread {
+      if (fullScreenSettingsPromise != null) {
+        promise.reject("CALL_PERMISSION_SETTINGS_ERROR", "Full-screen call settings are already open.")
+        return@runOnUiThread
+      }
+      fullScreenSettingsPromise = promise
+      try {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+            Uri.parse("package:${reactContext.packageName}"),
+        )
+        activity.startActivity(intent)
+      } catch (error: Exception) {
+        fullScreenSettingsPromise = null
+        promise.reject("CALL_PERMISSION_SETTINGS_ERROR", error)
+      }
+    }
+  }
+
+  override fun invalidate() {
+    reactContext.removeLifecycleEventListener(settingsListener)
+    settleFullScreenSettings(false)
+    super.invalidate()
   }
 }

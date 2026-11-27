@@ -37,6 +37,7 @@ import TransactionScreen from './screens/payment/TransactionScreen';
 import CallScreen from './screens/agora/CallScreen';
 import CallEntryScreen from './screens/agora/CallEntryScreen';
 import { ActiveCallProvider, useActiveCall } from './hooks/ActiveCallContext';
+import auth from '@react-native-firebase/auth';
 import IncomingCallScreen from './screens/agora/incomingCall/IncomingCallScreen';
 import { OutgoingCallScreen } from './screens/agora/outgoingCall/OutgoingCallScreen';
 import FemaleHistoryScreen from './screens/FemaleHistoryScreen';
@@ -53,6 +54,7 @@ import { UserProvider, useUser } from './hooks/UserContext';
 import AppUpdateGate from './components/appUpdate/AppUpdateGate';
 import {
   ACCEPTED_CALL_EVENT,
+  awaitNativeCallAnswer,
   cancelIncomingCallNotification,
   consumePendingAcceptedCall,
   clearPendingAcceptedCall,
@@ -242,8 +244,18 @@ function AppNavigator() {
   const { user } = useUser();
   const [deletionNoticeDismissed, setDeletionNoticeDismissed] =
     React.useState(false);
-  const { activeCall, visible, showCall, minimizeCall, clearCall } =
+  const { activeCall, visible, startCall, showCall, minimizeCall, clearCall } =
     useActiveCall();
+  const hadActiveCall = React.useRef(false);
+  React.useEffect(() => {
+    const notification = NativeModules.CallNotification;
+    if (activeCall && visible) {
+      notification?.retainCallWindow?.(activeCall.params.callId);
+    } else if (hadActiveCall.current) {
+      notification?.dismissCallWindow?.();
+    }
+    hadActiveCall.current = Boolean(activeCall);
+  }, [activeCall, visible]);
   const deletionRequest = user?.accountDeletion;
   const deletionRequested = deletionRequest?.status === true;
   const deletionDate = Number(deletionRequest?.scheduledDeletionAt || 0);
@@ -365,7 +377,9 @@ Thank you.`);
       return;
     }
     let subscribed = true;
+    let roomEvent = 0;
     const unsubscribe = RoomService.listenCallStatus(femaleUid, async room => {
+      const event = ++roomEvent;
       if (
         hostBusy &&
         room &&
@@ -376,7 +390,7 @@ Thank you.`);
         );
       }
       const pendingAction = await consumePendingAcceptedCall();
-      if (!subscribed) return;
+      if (!subscribed || event !== roomEvent) return;
       if (room?.status === 'ringing' && room.male && !activeCall) {
         setIncomingRoom(
           pendingAction?.callId === room.currentCallId ? null : room,
@@ -391,7 +405,7 @@ Thank you.`);
           if (incomingNotificationRef.current === room.currentCallId) {
             incomingNotificationRef.current = '';
           }
-          cancelIncomingCallNotification(room.currentCallId).catch(error =>
+          cancelIncomingCallNotification(room.currentCallId, false).catch(error =>
             console.warn(
               'Unable to clear foreground incoming notification:',
               error,
@@ -403,6 +417,7 @@ Thank you.`);
             room.currentCallId,
             room.male.name,
             femaleUid,
+            room.ringExpiresAt ?? undefined,
           ).catch(error =>
             console.warn('Unable to show incoming call notification:', error),
           );
@@ -472,29 +487,51 @@ Thank you.`);
 
   const acceptingNotificationRef = React.useRef(false);
   const openAcceptedNotificationCall = React.useCallback(async () => {
-    if (!femaleUid || activeCall || !navigationRef.isReady()) return;
+    if (activeCall || !navigationRef.isReady()) return;
     if (acceptingNotificationRef.current) return;
     acceptingNotificationRef.current = true;
     try {
       const pending = await consumePendingAcceptedCall();
-      if (!pending || pending.femaleUid !== femaleUid) return;
-      const snapshot = await databaseRef(`rooms/${femaleUid}`).once('value');
-      let room = snapshot.val() as Room | null;
-      if (
-        !room ||
-        !['ringing', 'accepted'].includes(room.status) ||
-        room.currentCallId !== pending.callId
-      ) {
+      if (!pending) return;
+      const hostUid = pending.native ? auth().currentUser?.uid : femaleUid;
+      if (!hostUid || pending.femaleUid !== hostUid) return;
+
+      const answer = pending.native
+        ? await awaitNativeCallAnswer(pending.callId)
+        : null;
+      if (answer && !answer.room) {
         await clearPendingAcceptedCall(pending.callId);
+        NativeModules.CallNotification?.dismissCallWindow?.();
+        Alert.alert('Unable to answer', 'The call ended or could not connect.');
         return;
       }
-      if (room.status === 'ringing') {
+      const roomRef = databaseRef(`rooms/${hostUid}`);
+      const hasExpired = () =>
+        pending.expiresAt !== undefined && pending.expiresAt <= Date.now();
+      let room =
+        answer?.room ?? ((await roomRef.once('value')).val() as Room | null);
+      if (
+        !room ||
+        !['calling', 'ringing', 'accepted'].includes(room.status) ||
+        room.currentCallId !== pending.callId ||
+        room.female?.uid !== hostUid
+      ) {
+        await clearPendingAcceptedCall(pending.callId);
+        NativeModules.CallNotification?.dismissCallWindow?.();
+        return;
+      }
+      if (room.status === 'ringing' || room.status === 'calling') {
+        if (hasExpired()) {
+          await clearPendingAcceptedCall(pending.callId);
+          NativeModules.CallNotification?.dismissCallWindow?.();
+          return;
+        }
         if (pending.action === 'reject-call') {
-          await databaseRef(`rooms/${femaleUid}`).transaction(current => {
+          await roomRef.transaction(current => {
             if (
               !current ||
               current.currentCallId !== pending.callId ||
-              current.status !== 'ringing'
+              !['calling', 'ringing'].includes(current.status)
             )
               return;
             return { ...current, status: 'rejected', updatedAt: Date.now() };
@@ -505,14 +542,16 @@ Thank you.`);
         }
         const initialRoom = room;
         let firstInvocation = true;
-        const result = await databaseRef(`rooms/${femaleUid}`).transaction(
+        const result = await roomRef.transaction(
           current => {
             const value = current || (firstInvocation ? initialRoom : null);
             firstInvocation = false;
             if (!value) return;
             if (
               value.currentCallId !== pending.callId ||
-              !['ringing', 'accepted'].includes(value.status)
+              value.female?.uid !== hostUid ||
+              !['calling', 'ringing', 'accepted'].includes(value.status) ||
+              (value.status !== 'accepted' && hasExpired())
             )
               return;
             return { ...value, status: 'accepted', updatedAt: Date.now() };
@@ -521,33 +560,40 @@ Thank you.`);
         if (!result.committed) return;
         room = result.snapshot.val() as Room;
       }
-      databaseRef(`users/${femaleUid}/profile/status`)
+      if (
+        !room ||
+        room.currentCallId !== pending.callId ||
+        room.female?.uid !== hostUid ||
+        room.status !== 'accepted' ||
+        !room.agora?.channelName
+      ) {
+        await clearPendingAcceptedCall(pending.callId);
+        NativeModules.CallNotification?.dismissCallWindow?.();
+        return;
+      }
+      databaseRef(`users/${hostUid}/profile/status`)
         .set('busy')
         .catch(error =>
           console.warn('Unable to update accepted-call presence:', error),
         );
-      const latest = await databaseRef(`rooms/${femaleUid}`).once('value');
-      room = latest.val() as Room | null;
-      if (
-        !room ||
-        room.currentCallId !== pending.callId ||
-        room.status !== 'accepted'
-      ) {
-        await clearPendingAcceptedCall(pending.callId);
-        return;
-      }
       setIncomingRoom(null);
-      navigationRef.navigate('Call', {
+      const params = {
         gender: 'female',
         userName: room.male?.name,
         avatarId: room.male?.avatarId,
         maleUid: room.male?.uid,
         maleGender: room.male?.gender,
-        femaleUid,
+        femaleUid: hostUid,
         callRatePerMinute: room.callRatePerMinute,
         callId: room.currentCallId,
         channelName: room.agora.channelName,
         agora: room.agora,
+        confirmedRoom: Boolean(answer?.room),
+      };
+      startCall(params);
+      navigationRef.resetRoot({
+        index: 0,
+        routes: [{ name: 'FemaleBottomTabs' }],
       });
       await clearPendingAcceptedCall(pending.callId);
     } catch (error) {
@@ -555,7 +601,7 @@ Thank you.`);
     } finally {
       acceptingNotificationRef.current = false;
     }
-  }, [activeCall, femaleUid]);
+  }, [activeCall, femaleUid, startCall]);
 
   React.useEffect(() => {
     const eventSubscription = DeviceEventEmitter.addListener(
@@ -563,10 +609,12 @@ Thank you.`);
       openAcceptedNotificationCall,
     );
     const appStateSubscription = AppState.addEventListener('change', state => {
-      if (state === 'active') {
-        setTimeout(() => openAcceptedNotificationCall(), 300);
-      }
+      if (state === 'active') openAcceptedNotificationCall();
     });
+    const unsubscribeAuth = auth().onAuthStateChanged(() =>
+      openAcceptedNotificationCall(),
+    );
+    openAcceptedNotificationCall();
     let attempts = 0;
     const initialTimer = setInterval(() => {
       if (++attempts > 60) {
@@ -578,6 +626,7 @@ Thank you.`);
     return () => {
       eventSubscription.remove();
       appStateSubscription.remove();
+      unsubscribeAuth();
       clearInterval(initialTimer);
     };
   }, [openAcceptedNotificationCall]);

@@ -27,10 +27,7 @@ still ends it. Audio interruptions retain the Agora session and let the SDK
 recover audio when the operating system releases it.
 
 On iOS, the audio background mode is enabled. A cellular call can take priority
-over the microphone/audio on either platform. This feature cannot provide
-simultaneous cellular and app-call audio, survive an explicit force-stop, or
-keep calls working without network access. This is not a CallKit/Android Telecom
-integration and does not add answering new incoming calls from a locked screen.
+over the microphone/audio on either platform.
 
 ## Device verification
 
@@ -72,20 +69,32 @@ Realtime Database connection does not write an offline status. The app restores
 or creates the waiting room after connectivity returns. Only the explicit Go
 Offline action disables the preference.
 
-An app-level room listener displays incoming calls over other screens. The male
-client also requests `/sendCallNotification` after atomically claiming a room;
-the trusted backend must send a high-priority, data-only FCM payload containing
-`type`, `callId`, `femaleUid`, and `callerName`. On Android the standard
-high-priority ringing notification includes Accept and Reject actions with call
-icons and sound. It does not use the full-screen-intent permission. If the call
-is still unresolved after 30 seconds, the incoming notification is replaced by
-a missed-call notification;
-iOS exposes matching notification-category actions. Reject updates Firebase in
-the background. Accept updates Firebase, opens the app, and continues into the
-call screen. Reliable delivery after normal process termination requires the
-backend route above or an equivalent Cloud Function trigger. Android force-stop
-prevents delivery until the app is reopened. Standard APNs notifications can
-alert locked iPhones, but native CallKit plus VoIP pushes are required for a
-system incoming-call screen with the strongest iOS delivery guarantees.
-The backend should also expire `ringing` rooms and write missed-call history so
-timeouts remain reliable when both clients are terminated.
+An app-level room listener shows incoming calls while the host is in the app.
+The caller requests `/sendCallNotification` after claiming a room. The backend
+validates the caller and room, sets a 50-second ringing deadline, and sends a
+high-priority, data-only Android FCM message that expires with the call.
+
+On Android, the native messaging service posts an incoming call notification
+before React starts. With notifications and full-screen intent access enabled,
+the locked device can open an incoming-call screen over the keyguard. The
+notification also exposes Answer and Decline when Android chooses heads-up
+presentation. Answer starts a guarded Firebase transaction while the app opens,
+then hands the committed room directly to the call screen. The lock-screen
+window is released when the call ends or is minimized.
+
+On Android, Go Online checks microphone and notification access. On Android 14
+and newer, it also waits for the host to allow full-screen calls in Settings.
+The ringing activity and a new app task created by answering while locked stay
+out of Recents. Opening Speakly from the launcher restores the normal app task
+entry.
+
+Check delivery with the host app in the background, swiped out of Recents, and
+with its process stopped by the OS. Repeat with the host device locked and the
+screen off, then answer from the full-screen view and from the notification.
+Also check that a late Answer leaves a canceled call closed, and that disabling
+full-screen access leaves the notification actions available. Android Settings
+Force stop blocks push delivery until the app is reopened. Swiping from Recents
+is a separate case.
+
+iOS uses regular APNs notifications with call actions. A system incoming-call
+screen on iOS requires CallKit and VoIP pushes.

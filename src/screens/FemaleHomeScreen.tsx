@@ -5,6 +5,7 @@ import {
   Animated,
   Image,
   NativeModules,
+  PermissionsAndroid,
   Platform,
   ScrollView,
   StyleSheet,
@@ -16,6 +17,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useIsFocused } from '@react-navigation/native';
 import LinearGradient from 'react-native-linear-gradient';
 import Ionicons from 'react-native-vector-icons/Ionicons';
+import notifee, { AuthorizationStatus } from '@notifee/react-native';
 
 import { getUserAvatar } from '../constants/constants';
 import RoomService from '../firebase/RoomService';
@@ -101,67 +103,51 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
 
   const ensureFullScreenCallPermission = useCallback(async () => {
     if (Platform.OS !== 'android' || Number(Platform.Version) < 34) return true;
-    try {
-      const canUse =
-        await NativeModules.CallNotification?.canUseFullScreenIntent?.();
-      if (canUse) return true;
-    } catch (error) {
-      console.warn('Unable to check full-screen call permission:', error);
-    }
+    const callNotification = NativeModules.CallNotification;
+    if (await callNotification?.canUseFullScreenIntent?.()) return true;
 
-    if (fullScreenPermissionPrompted.current) return false;
-    fullScreenPermissionPrompted.current = true;
-
-    Alert.alert(
-      'Allow full-screen call alerts',
-      'This is optional. You can still go online, but enabling full-screen notifications lets incoming calls open over the lock screen.',
-      [
-        { text: 'Not now', style: 'cancel' },
-        {
-          text: 'Open settings',
-          onPress: async () => {
-            try {
-              const callNotification = NativeModules.CallNotification;
-              if (
-                typeof callNotification?.openFullScreenIntentSettings ===
-                'function'
-              ) {
+    return new Promise<boolean>(resolve => {
+      Alert.alert(
+        'Allow full-screen calls',
+        'Turn on full-screen call alerts in Android settings to receive calls over the lock screen.',
+        [
+          { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+          {
+            text: 'Open settings',
+            onPress: async () => {
+              try {
                 await callNotification.openFullScreenIntentSettings();
-                return;
+                resolve(await callNotification.canUseFullScreenIntent());
+              } catch (error) {
+                console.warn('Unable to open full-screen call settings:', error);
+                Alert.alert(
+                  'Settings unavailable',
+                  'Open Android settings and allow full-screen call alerts for Speakly 121.',
+                );
+                resolve(false);
               }
-
-              throw new Error(
-                'The installed app does not include full-screen settings support.',
-              );
-            } catch (error) {
-              console.warn(
-                'Unable to open full-screen notification settings:',
-                error,
-              );
-              Alert.alert(
-                'Setting unavailable',
-                'Update Speakly 121 to the latest build, then try again. You can still go online without enabling this setting.',
-              );
-            }
+            },
           },
-        },
-      ],
-    );
-    return false;
+        ],
+        { cancelable: true, onDismiss: () => resolve(false) },
+      );
+    });
   }, []);
 
   useEffect(() => {
     if (
       !isOnline ||
+      !isFocused ||
       Platform.OS !== 'android' ||
       fullScreenPermissionPrompted.current
     ) {
       return;
     }
+    fullScreenPermissionPrompted.current = true;
     ensureFullScreenCallPermission().catch(error =>
       console.warn('Unable to verify full-screen call access:', error),
     );
-  }, [ensureFullScreenCallPermission, isOnline]);
+  }, [ensureFullScreenCallPermission, isFocused, isOnline]);
 
   useEffect(
     () => listenMinimumWithdrawalAmount(setMinimumWithdrawalAmount),
@@ -196,12 +182,40 @@ const FemaleHomeScreen: React.FC<Props> = ({ navigation }) => {
       return;
     }
 
-    // Full-screen call access improves incoming-call presentation, but it is
-    // not required for a host to be available or receive notifications.
-    await ensureFullScreenCallPermission();
-
     try {
       setGoingOnline(true);
+      if (Platform.OS === 'android') {
+        const microphone = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+        );
+        if (microphone !== PermissionsAndroid.RESULTS.GRANTED) {
+          Alert.alert(
+            'Microphone access required',
+            'Allow microphone access before going online so you can answer voice calls.',
+          );
+          return;
+        }
+        const notifications = await notifee.requestPermission();
+        if (notifications.authorizationStatus < AuthorizationStatus.AUTHORIZED) {
+          Alert.alert(
+            'Call notifications required',
+            'Allow notifications in Android settings to receive calls when the app is closed.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Open settings',
+                onPress: () => {
+                  notifee.openNotificationSettings().catch(error =>
+                    console.warn('Unable to open notification settings:', error),
+                  );
+                },
+              },
+            ],
+          );
+          return;
+        }
+        if (!(await ensureFullScreenCallPermission())) return;
+      }
       await RoomService.goOnline();
       navigation.navigate('OnlineRoom');
     } catch (error) {

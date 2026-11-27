@@ -87,6 +87,7 @@ export interface Room {
   createdAt: number;
   updatedAt: number;
   callRequestedAt?: number | null;
+  ringExpiresAt?: number | null;
   callStartedAt?: number | null;
   chargedAmount?: number | null;
   billingUpdatedAt?: number | null;
@@ -450,6 +451,7 @@ class RoomService {
       room.status = 'calling';
       room.currentCallId = callId;
       room.callRequestedAt = Date.now();
+      room.ringExpiresAt = null;
       room.callStartedAt = null;
       room.chargedAmount = 0;
       room.billingUpdatedAt = null;

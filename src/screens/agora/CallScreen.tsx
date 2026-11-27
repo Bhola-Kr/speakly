@@ -187,6 +187,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     femaleUid,
     maleUid,
     callId,
+    confirmedRoom,
     maleGender,
     expertGender,
     callRatePerMinute: routeCallRate,
@@ -1054,7 +1055,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       return;
     }
 
-    let observedCurrentCall = false;
+    let observedCurrentCall = confirmedRoom === true;
     return RoomService.listenCallStatus(femaleUid, room => {
       if (room.currentCallId !== callId) {
         if (observedCurrentCall) void finishCall(false);
@@ -1079,7 +1080,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         finishCall(false);
       }
     });
-  }, [callId, femaleUid, finishCall, finishCallFromRemote, gender]);
+  }, [callId, confirmedRoom, femaleUid, finishCall, finishCallFromRemote, gender]);
 
   return (
     <LinearGradient

@@ -37,7 +37,7 @@ import { closeVerifiedCall, endVerifiedCallRoom, isDatabaseKey } from './staleCa
 import { endCallForAdmin } from './adminCalls';
 import { generateLegacyAgoraTokens } from './legacyAgora';
 import {
-  chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
+  callIdIsValid, chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
   verifyAgoraCallback,
 } from './verifiedCalls';
 import { claimSignupOffer, reserveVerifiedWithdrawal, processVerifiedWithdrawal } from './verifiedWallet';
@@ -52,6 +52,7 @@ app.use(express.urlencoded({ extended: false }));
 
 const FIREBASE_DATA_ROOT = 'speakly';
 const HOST_FOLLOW_UP_MAX_LENGTH = 240;
+const INCOMING_CALL_RING_MS = 50_000;
 
 admin.initializeApp({
   projectId: FIREBASE_PROJECT_ID,
@@ -204,19 +205,17 @@ app.post('/sendChatNotification', async (req: Request, res: Response) => {
 
 app.post('/sendCallNotification', async (req: Request, res: Response) => {
   try {
-    const { type, recipientUid, femaleUid, callId, callerName } = req.body;
+    const callerUid = await authenticatedUid(req).catch(() => null);
+    if (!callerUid) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+    const { type, recipientUid, femaleUid, callId } = req.body || {};
 
     if (
       type !== 'incoming_call' ||
-      typeof recipientUid !== 'string' ||
-      !recipientUid.trim() ||
-      typeof femaleUid !== 'string' ||
-      !femaleUid.trim() ||
-      recipientUid.trim() !== femaleUid.trim() ||
-      typeof callId !== 'string' ||
-      !callId.trim() ||
-      typeof callerName !== 'string' ||
-      !callerName.trim()
+      !isDatabaseKey(femaleUid) ||
+      recipientUid !== femaleUid ||
+      !callIdIsValid(callId)
     ) {
       return res.status(400).json({
         success: false,
@@ -224,25 +223,44 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
       });
     }
 
-    const fcmToken = await getUserFcmToken(recipientUid.trim());
+    const roomRef = admin.database().ref(`${FIREBASE_DATA_ROOT}/rooms/${femaleUid}`);
+    const now = Date.now();
+    const ringing = await roomRef.transaction(room => {
+      if (room === null) return null;
+      if (
+        room.currentCallId !== callId ||
+        room.male?.uid !== callerUid ||
+        room.female?.uid !== femaleUid ||
+        room.status !== 'calling'
+      ) return undefined;
+      return { ...room, status: 'ringing', ringExpiresAt: now + INCOMING_CALL_RING_MS, updatedAt: now };
+    });
+    const room = ringing.snapshot.val();
+    if (!ringing.committed || !room) {
+      return res.json({ success: true, delivered: false });
+    }
+    const fcmToken = await getUserFcmToken(femaleUid);
     if (!fcmToken) {
       return res.status(200).json({ success: true, delivered: false });
     }
 
-    // Android receives data-only delivery so the app can build its full-screen
-    // Notifee notification. APNs receives the registered actionable category.
+    const ttl = room.ringExpiresAt - Date.now();
+    if (ttl <= 0) return res.json({ success: true, delivered: false });
+    const callerName = String(room.male.name || 'Someone').trim().slice(0, 100) || 'Someone';
+    // A data-only Android push lets native code post the live call immediately.
     await admin.messaging().send({
       token: fcmToken,
       data: {
         type: 'incoming_call',
-        recipientUid: recipientUid.trim(),
-        femaleUid: femaleUid.trim(),
-        callId: callId.trim(),
-        callerName: callerName.trim(),
+        femaleUid,
+        callId,
+        callerName,
+        expiresAt: String(room.ringExpiresAt),
       },
-      android: { priority: 'high' },
+      android: { priority: 'high', ttl },
       apns: {
         headers: {
+          'apns-expiration': String(Math.floor(room.ringExpiresAt / 1000)),
           'apns-priority': '10',
           'apns-push-type': 'alert',
         },
@@ -250,7 +268,7 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
           aps: {
             alert: {
               title: 'Incoming Voice Call',
-              body: `${callerName.trim()} is calling you`,
+              body: `${callerName} is calling you`,
             },
             category: 'incoming-call',
             sound: 'default',

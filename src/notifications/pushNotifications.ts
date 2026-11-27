@@ -22,6 +22,7 @@ import notifee, {
 } from '@notifee/react-native';
 import { hasCompletedSignup } from '../utils/profileValidation';
 import { scopedDatabase as database } from '../firebase/firebase';
+import type { Room } from '../firebase/RoomService';
 
 const CHANNEL_ID = 'voicetamil_general';
 // Android notification-channel sound settings are immutable after creation.
@@ -31,7 +32,9 @@ const INCOMING_CALL_CHANNEL_ID = 'speakly_incoming_calls_v4';
 const PENDING_ACCEPTED_CALL_KEY = 'pendingAcceptedNotificationCall';
 const HANDLED_CALL_KEY = 'handledNotificationCall';
 const ACTION_TTL_MS = 60_000;
-const MISSED_CALL_DELAY_MS = 30_000;
+const CALL_RING_MS = 50_000;
+const nativeCallNotification =
+  Platform.OS === 'android' ? NativeModules.CallNotification : undefined;
 export const ACCEPTED_CALL_EVENT = 'SpeaklyAcceptedNotificationCall';
 let tokenQueue = Promise.resolve();
 let signingOut = false;
@@ -76,6 +79,7 @@ export async function displayPushNotification(
   message: FirebaseMessagingTypes.RemoteMessage,
 ) {
   if (message.data?.type === 'incoming_call') {
+    if (nativeCallNotification?.showIncomingCall) return;
     // While foregrounded, the room listener shows the in-app incoming call
     // screen and ringtone. A system notification here would duplicate it.
     if (AppState.currentState === 'active') return;
@@ -86,6 +90,7 @@ export async function displayPushNotification(
         callId,
         String(message.data?.callerName || 'Someone'),
         femaleUid,
+        Number(message.data?.expiresAt) || undefined,
       );
     }
     return;
@@ -122,7 +127,13 @@ export async function displayIncomingCallNotification(
   callId: string,
   callerName: string,
   femaleUid: string,
+  expiresAt = Date.now() + CALL_RING_MS,
 ) {
+  if (nativeCallNotification?.showIncomingCall) {
+    await nativeCallNotification.showIncomingCall(callId, callerName, femaleUid, expiresAt);
+    return;
+  }
+  if (expiresAt <= Date.now()) return;
   const notificationId = `incoming-call-${callId}`;
   const displayedNotifications = await notifee.getDisplayedNotifications();
   if (displayedNotifications.some(item => item.id === notificationId)) return;
@@ -189,7 +200,7 @@ export async function displayIncomingCallNotification(
 
   const missedCallTrigger: TimestampTrigger = {
     type: TriggerType.TIMESTAMP,
-    timestamp: Date.now() + MISSED_CALL_DELAY_MS,
+    timestamp: expiresAt,
   };
   await notifee.createTriggerNotification(
     {
@@ -212,7 +223,10 @@ export async function displayIncomingCallNotification(
   );
 }
 
-export const cancelIncomingCallNotification = async (callId: string) => {
+export const cancelIncomingCallNotification = async (callId: string, resolved = true) => {
+  if (nativeCallNotification?.cancelIncomingCall) {
+    await nativeCallNotification.cancelIncomingCall(callId, resolved);
+  }
   if (Platform.OS === 'android') {
     try {
       await NativeModules.CallNotification?.stopIncomingCallRingtone?.();
@@ -291,6 +305,25 @@ export async function handleNotificationEvent(event: Event) {
 }
 
 export async function consumePendingAcceptedCall() {
+  const nativeAnswer = await nativeCallNotification?.getPendingCallAction?.();
+  if (nativeAnswer) {
+    return {
+      callId: String(nativeAnswer.callId),
+      femaleUid: String(nativeAnswer.femaleUid),
+      action: 'accept-call' as const,
+      expiresAt: Number(nativeAnswer.expiresAt) || undefined,
+      native: true,
+    };
+  }
+  return readStoredCallAction();
+}
+
+export async function awaitNativeCallAnswer(callId: string) {
+  const result = await nativeCallNotification?.awaitNativeCallAnswer?.(callId);
+  return (result ?? null) as { room?: Room } | null;
+}
+
+async function readStoredCallAction() {
   const saved = await AsyncStorage.getItem(PENDING_ACCEPTED_CALL_KEY);
   if (!saved) return null;
   try {
@@ -304,6 +337,8 @@ export async function consumePendingAcceptedCall() {
           femaleUid: String(value.femaleUid),
           callId: String(value.callId),
           action: value.action,
+          expiresAt: undefined,
+          native: false,
         }
       : null;
   } catch {
@@ -313,9 +348,10 @@ export async function consumePendingAcceptedCall() {
 }
 
 export async function clearPendingAcceptedCall(callId: string) {
-  const pending = await consumePendingAcceptedCall();
+  await nativeCallNotification?.clearPendingCallAction?.(callId);
+  await AsyncStorage.setItem(HANDLED_CALL_KEY, callId);
+  const pending = await readStoredCallAction();
   if (pending?.callId === callId) {
-    await AsyncStorage.setItem(HANDLED_CALL_KEY, callId);
     await AsyncStorage.removeItem(PENDING_ACCEPTED_CALL_KEY);
   }
 }
