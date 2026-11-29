@@ -78,7 +78,7 @@ const ProfileSettingScreen = ({ navigation }: Props) => {
       : String(phoneNumber).startsWith('+')
       ? phoneNumber
       : `+${phoneNumber}`;
-  const isAdmin = user?.isAdmin || false;
+  const isAdmin = user?.isAdmin === true;
   const profileName =
     gender === 'female' ? profile?.tamilName || profile?.name : profile?.name;
   const [totalCallDuration, setTotalCallDuration] = useState(0);

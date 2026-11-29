@@ -4,12 +4,90 @@ const admin = require('firebase-admin');
 const { logger } = require('firebase-functions');
 const secrets = require('../lib/secrets.js');
 const compensation = require('../lib/expertCompensation.js');
-const { chargeVerifiedCall, markVerifiedCallEnded } = require('../lib/verifiedCalls.js');
+const {
+  chargeVerifiedCall,
+  createAdminCall,
+  createVerifiedCall,
+  getAdminCallStatus,
+  markVerifiedCallEnded,
+} = require('../lib/verifiedCalls.js');
 
 const SESSIONS = 'speakly/verifiedRtcCalls';
 const CALL_ID = '12345678901234567890';
 const WALLET = 'speakly/users/caller/wallet';
 const HOST = 'speakly/users/host';
+
+test('only admins can place support calls, which never debit the wallet or credit earnings', async t => {
+  t.mock.method(secrets, 'getVerifiedAgoraConfig', () => ({}));
+  t.mock.method(secrets, 'verifiedCallsEnabled', () => true);
+  t.mock.method(compensation, 'authenticatedUid', async req => req.uid);
+  let isAdmin = false;
+  t.mock.method(compensation, 'requireAdmin', async () => {
+    if (!isAdmin) throw new Error('FORBIDDEN');
+  });
+  const app = admin.initializeApp({ databaseURL: 'https://demo-speakly.firebaseio.com' });
+  t.after(() => app.delete());
+  const sessionPath = `${SESSIONS}/${CALL_ID}`;
+  const roomPath = 'speakly/rooms/host';
+  const data = new Map([
+    ['speakly/users/caller', { profile: { name: 'Caller' }, wallet: { balance: 0 } }],
+    [HOST, { isExpert: true, settings: { voiceCallsEnabled: true }, expertEarnings: { verifiedAvailable: 2 } }],
+    [roomPath, { status: 'waiting', female: { uid: 'host' } }],
+  ]);
+  const writes = [];
+  const ref = path => ({
+    child: key => ref(`${path}/${key}`),
+    async once() { return { val: () => data.get(path) }; },
+    async transaction(update) {
+      const next = update(data.get(path) ?? null);
+      if (next !== undefined) {
+        writes.push(path);
+        data.set(path, next);
+      }
+      return { committed: next !== undefined, snapshot: { val: () => data.get(path) } };
+    },
+    async update(fields) {
+      writes.push(path);
+      data.set(path, { ...data.get(path), ...fields });
+    },
+  });
+  t.mock.method(admin.database(), 'ref', ref);
+
+  const request = async (handler, uid = 'caller') => {
+    const response = {
+      code: 200,
+      status(code) { this.code = code; return this; },
+      set() { return this; },
+      json(body) { return { code: this.code, body }; },
+    };
+    return handler({ uid, params: { callId: CALL_ID }, body: {
+      callId: CALL_ID, hostUid: 'host', adminCall: true,
+    } }, response);
+  };
+  assert.equal((await request(createAdminCall)).code, 403);
+  assert.equal((await request(createVerifiedCall)).body.message, 'Insufficient wallet balance');
+  assert.deepEqual(writes, []);
+
+  isAdmin = true;
+  const started = await request(createAdminCall);
+  assert.equal(started.code, 200);
+  assert.equal(started.body.room.currentCallId, CALL_ID);
+  assert.equal(started.body.room.adminCall, true);
+  assert.equal(started.body.room.callRatePerMinute, 0);
+  assert.equal(data.get(sessionPath).hostRatePaise, 0);
+  data.set(roomPath, { ...data.get(roomPath), status: 'ringing' });
+  assert.equal((await request(getAdminCallStatus, 'host')).body.verified, true);
+  assert.equal((await request(getAdminCallStatus, 'stranger')).body.verified, false);
+  data.set(roomPath, { ...data.get(roomPath), status: 'active', updatedAt: 1 });
+  writes.length = 0;
+  assert.equal((await request(chargeVerifiedCall)).body.charged, true);
+  assert.ok(data.get(roomPath).updatedAt > 1);
+  await markVerifiedCallEnded(CALL_ID, 'host');
+  await markVerifiedCallEnded(CALL_ID, 'caller');
+  assert.ok(data.get(sessionPath).finishedAt);
+  assert.equal(data.get(HOST).expertEarnings.verifiedAvailable, 2);
+  assert.ok(writes.every(path => path === roomPath || path === sessionPath));
+});
 
 test('hangup prorates an existing prepaid minute and retries without another refund or credit', async t => {
   t.mock.method(secrets, 'verifiedCallsEnabled', () => true);

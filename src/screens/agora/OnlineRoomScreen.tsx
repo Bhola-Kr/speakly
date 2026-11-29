@@ -333,6 +333,7 @@ const OnlineRoomScreen = ({ navigation }: Props) => {
         onAccept={acceptCall}
         onDecline={declineCall}
         userName={incomingRoom?.male?.name || 'Caller'}
+        adminCallId={incomingRoom?.adminCall ? incomingRoom.currentCallId : undefined}
         avatar={getUserAvatar({ profile: incomingRoom?.male })}
       />
     </>

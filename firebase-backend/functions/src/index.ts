@@ -38,7 +38,8 @@ import { endCallForAdmin } from './adminCalls';
 import { sendIncomingCallToDevices } from './callPushDevices';
 import { generateLegacyAgoraTokens } from './legacyAgora';
 import {
-  callIdIsValid, chargeVerifiedCall, createVerifiedCall, getVerifiedCallToken,
+  callIdIsValid, chargeVerifiedCall, createAdminCall, createVerifiedCall, getAdminCallStatus,
+  getVerifiedCallToken, isVerifiedAdminCall,
   verifyAgoraCallback,
 } from './verifiedCalls';
 import { claimSignupOffer, reserveVerifiedWithdrawal, processVerifiedWithdrawal } from './verifiedWallet';
@@ -246,7 +247,9 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
     if (!ringing.committed || !room) {
       return res.json({ success: true, delivered: false });
     }
-    const callerName = String(room.male.name || 'Someone').trim().slice(0, 100) || 'Someone';
+    const adminCall = room.adminCall === true && await isVerifiedAdminCall(callId, femaleUid, callerUid);
+    const callerName = adminCall ? 'Speakly Support' :
+      String(room.male.name || 'Someone').trim().slice(0, 100) || 'Someone';
     // A data-only Android push lets native code post the live call immediately.
     const userRef = admin.database().ref(`${FIREBASE_DATA_ROOT}/users/${femaleUid}`);
     const sent = await sendIncomingCallToDevices(userRef, {
@@ -255,6 +258,7 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
         femaleUid,
         callId,
         callerName,
+        ...(adminCall ? { adminCall: 'true' } : {}),
         expiresAt: String(room.ringExpiresAt),
       },
       android: { priority: 'high' },
@@ -268,8 +272,8 @@ app.post('/sendCallNotification', async (req: Request, res: Response) => {
         payload: {
           aps: {
             alert: {
-              title: 'Incoming Voice Call',
-              body: `${callerName} is calling you`,
+              title: adminCall ? 'Verified Speakly member' : 'Incoming Voice Call',
+              body: adminCall ? 'Speakly Support is calling. No host earnings.' : `${callerName} is calling you`,
             },
             category: 'incoming-call',
             sound: 'default',
@@ -424,6 +428,8 @@ app.get('/admin/users/:uid/expert-compensation', getExpertCompensationForAdmin);
 app.put('/admin/users/:uid/expert-compensation', updateExpertCompensation);
 app.post('/calls/:callId/settle-expert-earnings', settleExpertEarnings);
 app.post('/calls/verified', createVerifiedCall);
+app.post('/admin/calls', createAdminCall);
+app.get('/calls/:callId/admin-status', getAdminCallStatus);
 app.get('/calls/:callId/rtc-token', getVerifiedCallToken);
 app.post('/calls/:callId/charge-minute', chargeVerifiedCall);
 app.post('/calls/:callId/close', closeVerifiedCall);

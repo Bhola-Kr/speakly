@@ -68,7 +68,7 @@ class IncomingCallActivity : Activity() {
       IncomingCallNotifications.ANSWER -> respond(incoming, answer = true)
       IncomingCallNotifications.DECLINE -> respond(incoming, answer = false)
       else -> {
-        setContentView(IncomingCallView(this, incoming.callerName) { answer ->
+        setContentView(IncomingCallView(this, incoming.callerName, incoming.adminCall) { answer ->
           respond(incoming, answer)
         })
         handler.removeCallbacks(closeWhenResolved)

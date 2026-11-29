@@ -10,6 +10,7 @@ import { logger } from 'firebase-functions';
 import {
   authenticatedUid,
   DEFAULT_EXPERT_CALL_RATE_PER_MINUTE,
+  requireAdmin,
 } from './expertCompensation.js';
 import { getAgoraRtcWebhookSecret, getVerifiedAgoraConfig, verifiedCallsEnabled } from './secrets.js';
 import {
@@ -41,6 +42,7 @@ type Session = {
   hostRatePaise: number;
   createdAt: number;
   expiresAt: number;
+  adminCall?: true;
   closedAt?: number;
   sealedAt?: number;
   finishedAt?: number;
@@ -212,8 +214,22 @@ export const authenticatedCallRoute =
     }
   };
 
-export const createVerifiedCall = authenticatedCallRoute(
+const roomAvailableForAdminCall = (room: any) =>
+  room?.status === 'waiting' ||
+  room?.status === 'rejected' ||
+  room?.status === 'men_rejected' ||
+  (room?.status === 'ended' && room.callSettled !== false);
+
+const createCall = (adminCall: boolean) => authenticatedCallRoute(
   async (req, res, uid) => {
+    if (adminCall) {
+      try {
+        await requireAdmin(uid);
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'FORBIDDEN') throw error;
+        return res.status(403).json({ success: false, message: 'Admin access required' });
+      }
+    }
     if (!getVerifiedAgoraConfig()) {
       return res
         .status(503)
@@ -226,31 +242,36 @@ export const createVerifiedCall = authenticatedCallRoute(
         .json({ success: false, message: 'Invalid call participants' });
     }
     const root = db().ref(ROOT);
+    const roomRef = root.child('rooms/' + hostUid);
     const [caller, host, room, hostRate, callerBlock, hostBlock] =
       await Promise.all(
         [
           root.child('users/' + uid).once('value'),
           root.child('users/' + hostUid).once('value'),
-          root.child('rooms/' + hostUid).once('value'),
-          root.child('expertCompensation/' + hostUid).once('value'),
+          roomRef.once('value'),
+          adminCall
+            ? Promise.resolve(null)
+            : root.child('expertCompensation/' + hostUid).once('value'),
           root.child('blocks/' + uid + '/' + hostUid).once('value'),
           root.child('blocks/' + hostUid + '/' + uid).once('value'),
-        ].map(async request => (await request).val()),
+        ].map(async request => (await request)?.val()),
       );
+    const canCallHost = adminCall
+      ? room?.female?.uid === hostUid && roomAvailableForAdminCall(room)
+      : caller?.isExpert !== true && host?.settings?.voiceCallsEnabled === true &&
+        room?.status === 'waiting';
     if (
       !caller ||
-      caller.isExpert === true ||
       host?.isExpert !== true ||
-      host.settings?.voiceCallsEnabled !== true ||
-      room?.status !== 'waiting' ||
+      !canCallHost ||
       [callerBlock, hostBlock].some(block => block && block.isActive !== false)
     ) {
       return res
         .status(409)
         .json({ success: false, message: 'This host is unavailable' });
     }
-    const callerRatePaise = ratePaise(host.profile?.price, 500);
-    if (moneyPaise(caller.wallet?.balance) === 0) {
+    const callerRatePaise = adminCall ? 0 : ratePaise(host.profile?.price, 500);
+    if (!adminCall && moneyPaise(caller.wallet?.balance) === 0) {
       return res
         .status(409)
         .json({ success: false, message: 'Insufficient wallet balance' });
@@ -275,17 +296,19 @@ export const createVerifiedCall = authenticatedCallRoute(
         });
     }
     const session: Session = {
-      caller: party(uid, caller),
+      caller: adminCall
+        ? { uid, name: 'Speakly Support', tamilName: '', avatarId: 1 }
+        : party(uid, caller),
       host: party(hostUid, host),
       callerRtcUid,
       hostRtcUid,
       callerRatePaise,
-      hostRatePaise: ratePaise(
-        hostRate?.callRatePerMinute,
-        DEFAULT_EXPERT_CALL_RATE_PER_MINUTE * 100,
-      ),
+      hostRatePaise: adminCall
+        ? 0
+        : ratePaise(hostRate?.callRatePerMinute, DEFAULT_EXPERT_CALL_RATE_PER_MINUTE * 100),
       createdAt,
       expiresAt: createdAt + MAX_CALL_MS,
+      ...(adminCall ? { adminCall: true as const } : {}),
     };
     const result = await sessionRef(callId).transaction(current =>
       current === null ? session : undefined,
@@ -295,14 +318,81 @@ export const createVerifiedCall = authenticatedCallRoute(
         .status(409)
         .json({ success: false, message: 'This call already exists' });
     }
+    const channelName = VERIFIED_CHANNEL_PREFIX + callId;
+    if (adminCall) {
+      const claimed = await roomRef.transaction(current => {
+        if (current === null) return null;
+        if (current.female?.uid !== hostUid || !roomAvailableForAdminCall(current)) return;
+        return {
+          ...current,
+          status: 'calling',
+          currentCallId: callId,
+          adminCall: true,
+          callRequestedAt: createdAt,
+          updatedAt: createdAt,
+          ringExpiresAt: null,
+          callPushStatus: 'pending',
+          alertedCallId: null,
+          answerId: null,
+          callStartedAt: null,
+          chargedAmount: 0,
+          billingUpdatedAt: null,
+          legacyLastChargedAt: null,
+          legacyBillingStartedAt: null,
+          legacyBilledThrough: null,
+          callSettled: null,
+          male: session.caller,
+          callRatePerMinute: 0,
+          agora: {
+            channelName,
+            male: { uid: callerRtcUid },
+            female: { uid: hostRtcUid },
+          },
+        };
+      });
+      const claimedRoom = claimed.snapshot.val();
+      if (!claimed.committed || claimedRoom?.currentCallId !== callId) {
+        await sessionRef(callId).remove();
+        return res.status(409).json({ success: false, message: 'This host is unavailable' });
+      }
+      return res.json({ room: claimedRoom });
+    }
     return res.json({
-      channelName: VERIFIED_CHANNEL_PREFIX + callId,
+      channelName,
       callerRtcUid,
       hostRtcUid,
       rate: callerRatePaise / 100,
     });
   },
 );
+
+export const createVerifiedCall = createCall(false);
+export const createAdminCall = createCall(true);
+
+export async function isVerifiedAdminCall(
+  callId: string,
+  hostUid: string,
+  callerUid: string,
+) {
+  if (!callIdIsValid(callId)) return false;
+  const session = (await sessionRef(callId).once('value')).val() as Session | null;
+  return session?.adminCall === true &&
+    session.host.uid === hostUid &&
+    session.caller.uid === callerUid &&
+    !session.closedAt &&
+    !session.sealedAt &&
+    Date.now() < session.expiresAt;
+}
+
+export const getAdminCallStatus = authenticatedCallRoute(async (req, res, uid) => {
+  const callId = req.params.callId;
+  if (!callIdIsValid(callId)) return res.status(400).json({ success: false, message: 'Invalid call' });
+  const room = (await db().ref(ROOT + '/rooms/' + uid).once('value')).val();
+  const verified = room?.currentCallId === callId &&
+    room?.status === 'ringing' && uidIsValid(room.male?.uid) &&
+    await isVerifiedAdminCall(callId, uid, room.male.uid);
+  return res.set('Cache-Control', 'no-store').json({ verified });
+});
 
 export const getVerifiedCallToken = authenticatedCallRoute(
   async (req, res, uid) => {
@@ -363,6 +453,7 @@ export const getVerifiedCallToken = authenticatedCallRoute(
       channelName,
       uid: rtcUid,
       token,
+      adminCall: session.adminCall === true,
     });
   },
 );
@@ -397,6 +488,16 @@ export const chargeVerifiedCall = authenticatedCallRoute(
       room.female?.uid !== session.host.uid
     ) {
       return res.json({ charged: false });
+    }
+
+    if (session.adminCall) {
+      // Keep the active room alive without opening a wallet ledger.
+      const heartbeat = await roomRef.transaction(current => {
+        if (current === null) return null;
+        if (current.status !== 'active' || current.currentCallId !== id) return;
+        return { ...current, updatedAt: Math.max(Number(current.updatedAt) || 0, now) };
+      });
+      return res.json({ charged: heartbeat.committed && heartbeat.snapshot.val()?.currentCallId === id });
     }
 
     const wallet = db().ref(ROOT + '/users/' + uid + '/wallet');
@@ -571,6 +672,10 @@ async function creditClosedCall(id: string, session: Session) {
   if (session.finishedAt || !session.closedAt) return;
   const ref = sessionRef(id);
   const now = Date.now();
+  if (session.adminCall) {
+    await ref.update({ finishedAt: now });
+    return;
+  }
 
   const walletRef = db().ref(ROOT + '/users/' + session.caller.uid + '/wallet');
   const closedAt = session.closedAt;

@@ -68,6 +68,13 @@ class CallNotificationModule(
   }
 
   @ReactMethod
+  fun showAdminIncomingCall(callId: String, callerName: String, femaleUid: String, expiresAt: Double, promise: Promise) {
+    val call = IncomingCall.create(callId, femaleUid, callerName, expiresAt.toLong(), adminCall = true)
+    if (call != null) IncomingCallNotifications.show(reactContext, call)
+    promise.resolve(null)
+  }
+
+  @ReactMethod
   fun cancelIncomingCall(callId: String, resolved: Boolean, promise: Promise) {
     IncomingCallNotifications.dismiss(reactContext, callId, resolved)
     promise.resolve(null)

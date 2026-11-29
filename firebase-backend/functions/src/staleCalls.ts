@@ -75,6 +75,7 @@ export const finalizeEndedCall = async (expertUid: string, endedRoom: any) => {
       ...current,
       status: current.female?.uid === expertUid ? 'waiting' : 'offline',
       currentCallId: '',
+      adminCall: null,
       male: null,
       callStartedAt: null,
       chargedAmount: null,

@@ -22,6 +22,7 @@ class IncomingCallMessagingService : ReactNativeFirebaseMessagingService() {
         data["femaleUid"],
         data["callerName"],
         data["expiresAt"]?.toLongOrNull() ?: (message.sentTime + IncomingCall.RING_MS),
+        data["adminCall"] == "true",
     ) ?: return
     IncomingCallNotifications.show(this, call)
   }

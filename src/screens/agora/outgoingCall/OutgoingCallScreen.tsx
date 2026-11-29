@@ -24,6 +24,7 @@ import {
   stopOutgoingRingback,
 } from '../../../utils/outgoingRingback';
 import { trackCallLifecycle } from '../../../firebase/analytics';
+import AdminCallBadge from '../AdminCallBadge';
 
 const UNANSWERED_CALL_TIMEOUT_MS = 50_000;
 
@@ -38,6 +39,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
   const data = route?.params?.user;
   const femaleUid = route?.params?.room?.female?.uid ?? data?.uid;
   const callId = route?.params?.room?.currentCallId;
+  const adminCall = route?.params?.room?.adminCall === true;
   const tamilName = String(data?.tamilName || '').trim();
   const englishName = String(data?.name || '').trim();
   const displayName = tamilName || englishName || 'N/A';
@@ -362,6 +364,7 @@ export const OutgoingCallScreen: React.FC<Props> = ({ navigation, route }) => {
         )}
 
         <Text style={styles.city}>{copy.host.roleName}</Text>
+        {adminCall && <AdminCallBadge isCaller />}
 
         <View
           style={[

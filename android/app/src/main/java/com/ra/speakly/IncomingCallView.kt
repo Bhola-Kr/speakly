@@ -29,6 +29,7 @@ import kotlin.math.roundToInt
 internal class IncomingCallView(
     context: Context,
     callerName: String,
+    adminCall: Boolean,
     onResponse: (Boolean) -> Unit,
 ) : ScrollView(context) {
   private val primary = Color.rgb(201, 31, 70)
@@ -69,6 +70,13 @@ internal class IncomingCallView(
         ellipsize = TextUtils.TruncateAt.END
         ViewCompat.setAccessibilityHeading(this, true)
       }, fullWidth(top = if (compact) 6 else 10))
+      if (adminCall) {
+        addView(label(context.getString(R.string.verified_speakly_member), 14f, Color.rgb(19, 101, 91)).apply {
+          background = solid(Color.rgb(231, 247, 241), radius = 18, stroke = Color.rgb(178, 218, 207))
+          setPadding(dp(12), dp(7), dp(12), dp(7))
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(label(context.getString(R.string.support_call_no_earnings), 12f, textColor), fullWidth(top = 5))
+      }
       addView(actions(onResponse), fullWidth(top = if (compact) 18 else 26))
     }
     val cardWidth = (resources.configuration.screenWidthDp - 40).coerceIn(160, 420)

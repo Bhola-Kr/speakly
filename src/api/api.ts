@@ -1,4 +1,5 @@
 import auth from '@react-native-firebase/auth';
+import type { Room } from '../firebase/RoomService';
 
 export const API_BASE_URL =
   'https://us-central1-recent-chat-7fd34.cloudfunctions.net/apiV2';
@@ -210,9 +211,17 @@ class Api {
   }
 
   getVerifiedCallToken(callId: string) {
-    return this.get<{ appId: string; channelName: string; uid: number; token: string }>(
+    return this.get<{ appId: string; channelName: string; uid: number; token: string; adminCall?: boolean }>(
       `/calls/${encodeURIComponent(callId)}/rtc-token`,
     );
+  }
+
+  createAdminCall(callId: string, hostUid: string) {
+    return this.post<{ room: Room }>('/admin/calls', { callId, hostUid });
+  }
+
+  getAdminCallStatus(callId: string) {
+    return this.get<{ verified: boolean }>(`/calls/${encodeURIComponent(callId)}/admin-status`);
   }
 
   chargeVerifiedCall(callId: string) {

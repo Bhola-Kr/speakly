@@ -19,11 +19,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Colors from '../../constants/colors';
 import UI from '../../constants/ui';
 import { copy } from '../../constants/strings';
+import Api from '../../api/api';
+import AdminCallBadge from './AdminCallBadge';
 
 interface Props {
   visible: boolean;
   avatar: ImageSourcePropType;
   userName: string;
+  adminCallId?: string;
   onAccept: () => void;
   onDecline: () => void;
 }
@@ -32,6 +35,7 @@ const IncomingCallModal = ({
   visible,
   avatar,
   userName,
+  adminCallId,
   onAccept,
   onDecline,
 }: Props) => {
@@ -47,6 +51,21 @@ const IncomingCallModal = ({
     borderRadius: portraitSize / 2,
   };
   const avatarSize = portraitSize - 16;
+  const [verifiedCallId, setVerifiedCallId] = React.useState<string>();
+  const adminCall = Boolean(adminCallId && verifiedCallId === adminCallId);
+
+  useEffect(() => {
+    if (!visible || !adminCallId) return;
+    let active = true;
+    Api.getAdminCallStatus(adminCallId)
+      .then(({ verified }) => {
+        if (active) setVerifiedCallId(verified ? adminCallId : undefined);
+      })
+      .catch(error => console.warn('Unable to verify support call:', error));
+    return () => {
+      active = false;
+    };
+  }, [adminCallId, visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -199,8 +218,9 @@ const IncomingCallModal = ({
                 numberOfLines={2}
                 style={styles.name}
               >
-                {userName}
+                {adminCall ? 'Speakly Support' : userName}
               </Text>
+              {adminCall && <AdminCallBadge />}
 
               <View style={styles.actions}>
                 <TouchableOpacity

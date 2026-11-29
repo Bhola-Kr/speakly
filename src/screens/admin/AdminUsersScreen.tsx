@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -33,7 +33,7 @@ import {
 } from '../../api/calls';
 import type { PaymentTransaction } from '../../api/api';
 import HostCallCompletionRate from '../../components/HostCallCompletionRate';
-import { HOST_CALL_COMPLETION_LIMIT } from '../../firebase/RoomService';
+import RoomService, { HOST_CALL_COMPLETION_LIMIT } from '../../firebase/RoomService';
 import AdminActiveCalls from './AdminActiveCalls';
 import AdminHostNotification from './AdminHostNotification';
 
@@ -321,6 +321,8 @@ const toDirectoryUser = (user: UserRecord): UserRecord => ({
 export const AdminUsersScreen = ({ navigation }: any) => {
   const { user: currentUser } = useUser();
   const allowed = currentUser?.isAdmin === true;
+  const startingHostCall = useRef(false);
+  const [callingHostUid, setCallingHostUid] = useState<string>();
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [directoryUsers, setDirectoryUsers] = useState<UserRecord[]>([]);
   const [hostsOnly, setHostsOnly] = useState(false);
@@ -1366,57 +1368,121 @@ export const AdminUsersScreen = ({ navigation }: any) => {
       </SafeAreaView>
     );
 
+  const callHost = async (item: UserRecord) => {
+    const hostUid = item.uid;
+    if (
+      !allowed ||
+      !hostUid ||
+      item.isExpert !== true ||
+      startingHostCall.current
+    )
+      return;
+    startingHostCall.current = true;
+    setCallingHostUid(hostUid);
+    try {
+      const room = await RoomService.callHostAsAdmin(hostUid);
+      navigation.navigate('OutgoingCall', {
+        user: { ...room.female, ...item.profile, uid: hostUid },
+        room,
+      });
+    } catch (callError) {
+      Alert.alert(
+        'Unable to Call Host',
+        callError instanceof Error ? callError.message : 'Please try again.',
+      );
+    } finally {
+      startingHostCall.current = false;
+      setCallingHostUid(undefined);
+    }
+  };
+
   const renderUser = ({ item }: { item: UserRecord }) => {
     const uid = String(item.uid || '');
     const name = String(
       item.profile?.name || item.profile?.tamilName || 'Unnamed user',
     );
-    const preferredLanguage = getPreferredLanguage(item);
     const isExpertAccount =
       item.isExpert === true ||
       item.profile?.role === 'expert' ||
       Boolean(item.expertApplication);
-    const availableEarnings = formatEarning(item.expertEarnings?.verifiedAvailable);
+    const availableEarnings = formatEarning(
+      item.expertEarnings?.verifiedAvailable,
+    );
     const totalEarnings = formatEarning(item.expertEarnings?.verifiedTotal);
     const currentBalance = Number(item.wallet?.balance ?? 0);
     return (
-      <TouchableOpacity style={styles.userRow} onPress={() => selectUser(item)}>
-        <View style={styles.userAvatar}>
-          <Text style={styles.userAvatarText}>
-            {name.trim().charAt(0).toUpperCase() || '?'}
-          </Text>
-        </View>
-        <View style={styles.userCopy}>
-          <Text style={styles.userName} numberOfLines={1}>
-            {name}
-          </Text>
-          <Text style={styles.userMeta} numberOfLines={1}>
-            {String(item.phone || item.profile?.phone || uid)}
-          </Text>
-          <Text style={styles.userCreated} numberOfLines={1}>
-            Joined {formatCreatedAt(item.createdAt)}
-          </Text>
-          <Text
-            style={[
-              styles.userBalance,
-              currentBalance <= 0 && styles.userBalanceZero,
-            ]}
-            numberOfLines={1}
-          >
-            Balance: ₹{Number.isFinite(currentBalance) ? currentBalance.toFixed(2) : '0.00'}
-          </Text>
-          {isExpertAccount ? (
-            <Text style={styles.userEarnings} numberOfLines={1}>
-              Earnings: ₹{availableEarnings} available · ₹{totalEarnings} total
+      <View style={styles.userRow}>
+        <TouchableOpacity
+          style={styles.userEditButton}
+          onPress={() => selectUser(item)}
+        >
+          <View style={styles.userAvatar}>
+            <Text style={styles.userAvatarText}>
+              {name.trim().charAt(0).toUpperCase() || '?'}
             </Text>
-          ) : null}
-        </View>
-        <MaterialCommunityIcons
-          name="chevron-right"
-          size={23}
-          color={Colors.placeholder}
-        />
-      </TouchableOpacity>
+          </View>
+          <View style={styles.userCopy}>
+            <Text style={styles.userName} numberOfLines={1}>
+              {name}
+            </Text>
+            <Text style={styles.userMeta} numberOfLines={1}>
+              {String(item.phone || item.profile?.phone || uid)}
+            </Text>
+            <Text style={styles.userCreated} numberOfLines={1}>
+              Joined {formatCreatedAt(item.createdAt)}
+            </Text>
+            <Text
+              style={[
+                styles.userBalance,
+                currentBalance <= 0 && styles.userBalanceZero,
+              ]}
+              numberOfLines={1}
+            >
+              Balance: ₹
+              {Number.isFinite(currentBalance)
+                ? currentBalance.toFixed(2)
+                : '0.00'}
+            </Text>
+            {isExpertAccount ? (
+              <Text style={styles.userEarnings} numberOfLines={1}>
+                Earnings: ₹{availableEarnings} available · ₹{totalEarnings}{' '}
+                total
+              </Text>
+            ) : null}
+          </View>
+          <MaterialCommunityIcons
+            name="chevron-right"
+            size={23}
+            color={Colors.placeholder}
+          />
+        </TouchableOpacity>
+        {item.isExpert === true && uid && uid !== auth().currentUser?.uid ? (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={`Call ${name} as Speakly Support`}
+            accessibilityState={{
+              disabled: Boolean(callingHostUid),
+              busy: callingHostUid === uid,
+            }}
+            disabled={Boolean(callingHostUid)}
+            style={styles.callHostButton}
+            onPress={() => callHost(item)}
+          >
+            {callingHostUid === uid ? (
+              <ActivityIndicator color={Colors.secondary} size="small" />
+            ) : (
+              <>
+                <MaterialCommunityIcons
+                  name="phone-outline"
+                  size={17}
+                  color={Colors.secondary}
+                />
+                <Text style={styles.callHostText}>Call host</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        ) : null}
+      </View>
     );
   };
 
@@ -1534,6 +1600,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
         <FlatList
           key={adminTab}
           data={adminTab === 'users' ? displayedUsers : []}
+          extraData={callingHostUid}
           keyExtractor={item => String(item.uid)}
           renderItem={renderUser}
           keyboardShouldPersistTaps="handled"
@@ -2648,6 +2715,21 @@ const styles = StyleSheet.create({
   },
   userAvatarText: { color: Colors.white, fontSize: 17, fontWeight: '700' },
   userCopy: { flex: 1, minWidth: 0 },
+  userEditButton: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  callHostButton: {
+    minHeight: 44,
+    minWidth: 84,
+    paddingHorizontal: 8,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: Colors.border,
+  },
+  callHostText: { color: Colors.secondary, fontSize: 12, fontWeight: '800' },
   userName: {
     color: Colors.text,
     fontSize: 15,

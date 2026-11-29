@@ -64,6 +64,7 @@ import {
 import { AdminUsersScreen } from './screens/admin/AdminUsersScreen';
 import IncomingCallModal from './screens/agora/IncomingCallModal';
 import RoomService, { Room } from './firebase/RoomService';
+import Api from './api/api';
 import database from '@react-native-firebase/database';
 import { databaseRef } from './firebase/firebase';
 import AppAlert from './components/AppAlert';
@@ -420,12 +421,18 @@ Thank you.`);
             ),
           );
         } else if (incomingNotificationRef.current !== room.currentCallId) {
+          const adminCall = room.adminCall === true && (
+            await Api.getAdminCallStatus(room.currentCallId)
+              .catch(() => ({ verified: false }))
+          ).verified;
+          if (!subscribed || event !== roomEvent) return;
           incomingNotificationRef.current = room.currentCallId;
           displayIncomingCallNotification(
             room.currentCallId,
-            room.male.name,
+            adminCall ? 'Speakly Support' : room.male.name,
             femaleUid,
             room.ringExpiresAt ?? undefined,
+            adminCall,
           ).catch(error =>
             console.warn('Unable to show incoming call notification:', error),
           );
@@ -641,6 +648,7 @@ Thank you.`);
           onAccept={acceptIncomingCall}
           onDecline={declineIncomingCall}
           userName={incomingRoom?.male?.name || 'Caller'}
+          adminCallId={incomingRoom?.adminCall ? incomingRoom.currentCallId : undefined}
           avatar={getUserAvatar({ profile: incomingRoom?.male })}
         />
         <Modal

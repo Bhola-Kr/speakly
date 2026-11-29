@@ -34,21 +34,23 @@ internal data class IncomingCall(
     val hostUid: String,
     val callerName: String,
     val expiresAt: Long,
+    val adminCall: Boolean,
 ) {
   fun putInto(intent: Intent): Intent = intent
       .putExtra("callId", id)
       .putExtra("femaleUid", hostUid)
       .putExtra("callerName", callerName)
       .putExtra("expiresAt", expiresAt)
+      .putExtra("adminCall", adminCall)
 
   companion object {
     const val RING_MS = 50_000L
     private val key = Regex("[A-Za-z0-9_-]{1,128}")
 
-    fun create(id: String?, uid: String?, name: String?, expiry: Long): IncomingCall? {
+    fun create(id: String?, uid: String?, name: String?, expiry: Long, adminCall: Boolean = false): IncomingCall? {
       if (id == null || uid == null || !key.matches(id) || !key.matches(uid)) return null
       if (expiry <= System.currentTimeMillis()) return null
-      return IncomingCall(id, uid, name?.trim()?.take(100).orEmpty().ifBlank { "Unknown caller" }, expiry)
+      return IncomingCall(id, uid, name?.trim()?.take(100).orEmpty().ifBlank { "Unknown caller" }, expiry, adminCall)
     }
 
     fun from(intent: Intent): IncomingCall? = create(
@@ -56,6 +58,7 @@ internal data class IncomingCall(
         intent.getStringExtra("femaleUid"),
         intent.getStringExtra("callerName"),
         intent.getLongExtra("expiresAt", 0),
+        intent.getBooleanExtra("adminCall", false),
     )
   }
 }
@@ -355,7 +358,7 @@ internal object IncomingCallNotifications {
         else Notification.Builder(context)
     builder.setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(call.callerName)
-        .setContentText("Incoming voice call")
+        .setContentText(if (call.adminCall) context.getString(R.string.verified_speakly_member) else "Incoming voice call")
         .setCategory(Notification.CATEGORY_CALL)
         .setVisibility(Notification.VISIBILITY_PUBLIC)
         .setOngoing(true)

@@ -9,6 +9,7 @@ import * as admin from 'firebase-admin';
 import { logger } from 'firebase-functions';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { RECHARGE_PACKS } from './constants';
+import { requireAdmin } from './expertCompensation';
 import {
   PAYU_CALLBACK_URL,
   PAYU_ENVIRONMENT,
@@ -108,11 +109,7 @@ const getAuthenticatedUid = async (req: Request) => {
 
 const requirePaymentAdmin = async (req: Request) => {
   const uid = await getAuthenticatedUid(req);
-  const snapshot = await admin
-    .database()
-    .ref(`${DATA_ROOT}/users/${uid}/isAdmin`)
-    .once('value');
-  if (snapshot.val() !== true) throw new Error('FORBIDDEN');
+  await requireAdmin(uid);
   return uid;
 };
 

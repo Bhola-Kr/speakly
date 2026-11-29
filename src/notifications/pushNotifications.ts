@@ -94,6 +94,7 @@ export async function displayPushNotification(
         String(message.data?.callerName || 'Someone'),
         femaleUid,
         Number(message.data?.expiresAt) || undefined,
+        message.data?.adminCall === 'true',
       );
     }
     return;
@@ -131,7 +132,12 @@ export async function displayIncomingCallNotification(
   callerName: string,
   femaleUid: string,
   expiresAt = Date.now() + CALL_RING_MS,
+  adminCall = false,
 ) {
+  if (adminCall && nativeCallNotification?.showAdminIncomingCall) {
+    await nativeCallNotification.showAdminIncomingCall(callId, callerName, femaleUid, expiresAt);
+    return;
+  }
   if (nativeCallNotification?.showIncomingCall) {
     await nativeCallNotification.showIncomingCall(callId, callerName, femaleUid, expiresAt);
     return;
@@ -161,8 +167,8 @@ export async function displayIncomingCallNotification(
   });
   await notifee.displayNotification({
     id: notificationId,
-    title: 'Incoming Call',
-    body: `${callerName || 'Someone'} is calling you`,
+    title: adminCall ? 'Verified Speakly member' : 'Incoming Call',
+    body: adminCall ? 'Speakly Support is calling. No host earnings.' : `${callerName || 'Someone'} is calling you`,
     data: { type: 'incoming_call', callId, femaleUid },
     android: {
       channelId,

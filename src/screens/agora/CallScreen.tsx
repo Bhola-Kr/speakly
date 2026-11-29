@@ -42,6 +42,7 @@ import { scopedDatabase as database } from '../../firebase/firebase';
 import InCallManager from 'react-native-incall-manager';
 
 import styles from './styles';
+import AdminCallBadge from './AdminCallBadge';
 import {
   startCallRuntime,
   stopCallRuntime,
@@ -82,6 +83,7 @@ type Props = {
 
 const LOW_BALANCE_MINUTES = 3;
 const BILLING_INTERVAL_MS = 5_000;
+const ADMIN_CALL_HEARTBEAT_MS = 25_000;
 const LEGACY_AGORA_APP_ID = '7987e176f76542f4b8998d6e8e88f5db';
 
 const formatCallTime = (seconds: number) =>
@@ -233,6 +235,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const callEndTrackedRef = useRef(false);
   const freeTrialTrackedRef = useRef(false);
   const billingAuthorizedRef = useRef(false);
+  const adminCallRef = useRef(false);
+  const [adminCall, setAdminCall] = useState(false);
+  const showWallet = !adminCall;
 
   const [durationStartedAt, setDurationStartedAt] = useState(0);
   const [roomStartedAt, setRoomStartedAt] = useState(0);
@@ -257,12 +262,11 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   const [freeCallSecondsRemaining, setFreeCallSecondsRemaining] = useState(0);
 
   const walletBalance = Number(user?.wallet?.balance);
+  const participantBalance = isCaller ? walletBalance : callerBalance;
   const displayedBalance =
-    gender === 'male'
-      ? Number.isFinite(walletBalance)
-        ? Math.max(0, walletBalance)
-        : null
-      : callerBalance;
+    showWallet && participantBalance !== null && Number.isFinite(participantBalance)
+      ? Math.max(0, participantBalance)
+      : null;
   const estimatedSecondsRemaining =
     displayedBalance === null
       ? null
@@ -272,6 +276,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   useEffect(() => {
     if (
       !roomStartedAt ||
+      !showWallet ||
       gender !== 'male' ||
       !user?.uid ||
       !signupOfferClaimedAt ||
@@ -329,6 +334,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     };
   }, [
     roomStartedAt,
+    showWallet,
     femaleUid,
     gender,
     user?.offers?.signupOffer?.amount,
@@ -359,7 +365,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
   }, [billingStarted, callRatePerMinute, connected, countdownBalance]);
 
   useEffect(() => {
-    if (gender !== 'female' || !maleUid) {
+    if (!showWallet || gender !== 'female' || !maleUid) {
       setCallerBalance(null);
       return;
     }
@@ -374,7 +380,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     return () => {
       balanceRef.off('value', listener);
     };
-  }, [gender, maleUid]);
+  }, [gender, maleUid, showWallet]);
 
   const requestPermission = useCallback(async () => {
     if (Platform.OS !== 'android') {
@@ -424,7 +430,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           endReason || (callConnectedAtRef.current ? 'normal' : 'not_connected'),
         );
         const callerUid = auth().currentUser?.uid;
-        if (isCaller && callerUid && callConnectedAtRef.current) {
+        if (isCaller && callerUid && callConnectedAtRef.current && !adminCallRef.current) {
           trackMetaCallCompleted({
             uid: callerUid,
             callId,
@@ -563,7 +569,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         callId,
         isLegacyCall,
       );
-      if (charged) billingAuthorizedRef.current = true;
+      if (charged && !adminCallRef.current) billingAuthorizedRef.current = true;
       return charged;
     } catch (error) {
       console.warn('Unable to charge call:', error);
@@ -600,11 +606,12 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
       }
 
       if (!billingAuthorized) {
-        await endForInsufficientBalance();
+        if (adminCallRef.current) await finishCall();
+        else await endForInsufficientBalance();
         return;
       }
 
-      setBillingStarted(true);
+      if (!adminCallRef.current) setBillingStarted(true);
       billingTimerRef.current = setCallInterval(async () => {
         if (
           callEndedRef.current ||
@@ -618,13 +625,14 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
         const billingCanContinue = await checkCallBilling();
 
         if (!billingCanContinue) {
-          await endForInsufficientBalance();
+          if (adminCallRef.current) await finishCall();
+          else await endForInsufficientBalance();
         }
-      }, BILLING_INTERVAL_MS);
+      }, adminCallRef.current ? ADMIN_CALL_HEARTBEAT_MS : BILLING_INTERVAL_MS);
     } finally {
       billingStartingRef.current = false;
     }
-  }, [checkCallBilling, endForInsufficientBalance, gender]);
+  }, [checkCallBilling, endForInsufficientBalance, finishCall, gender]);
 
   const initializeAgora = useCallback(async (isCancelled: () => boolean) => {
     if (!callId || (!isLegacyCall && channelName !== `verified_${callId}`)) {
@@ -636,11 +644,13 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
     const [permission, credentials] = await Promise.all([
       requestPermission(),
       isLegacyCall
-        ? { appId: legacyAppId, channelName, uid, token: legacyToken }
+        ? { appId: legacyAppId, channelName, uid, token: legacyToken, adminCall: false }
         : Api.getVerifiedCallToken(callId),
       waitForAgoraTeardown(),
     ]);
     if (isCancelled() || callEndedRef.current) return;
+    adminCallRef.current = credentials.adminCall === true;
+    setAdminCall(adminCallRef.current);
     if (!permission) {
       Alert.alert('Permission', 'Microphone permission required.');
       await finishCall();
@@ -721,7 +731,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           })
           .catch(error => console.warn('Unable to update call presence:', error));
       }
-      if (isCaller && !callStartedTrackedRef.current) {
+      if (isCaller && !adminCallRef.current && !callStartedTrackedRef.current) {
         callStartedTrackedRef.current = true;
         trackCallStarted('caller', callRatePerMinute);
       }
@@ -740,7 +750,9 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
           const now = Date.now();
           callConnectedAtRef.current = now;
           setDurationStartedAt(now);
-          trackCallConnected(isCaller ? 'caller' : 'expert', callRatePerMinute);
+          if (!adminCallRef.current) {
+            trackCallConnected(isCaller ? 'caller' : 'expert', callRatePerMinute);
+          }
         } else {
           trackCallLifecycle('CallReconnected', {
             role: isCaller ? 'caller' : 'expert',
@@ -1348,7 +1360,7 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
                 compactLayout && styles.nameCompact,
               ]}
             >
-              {displayName}
+              {adminCall && !isCaller ? 'Speakly Support' : displayName}
             </Text>
 
             {showEnglishName && (
@@ -1363,6 +1375,8 @@ const CallScreen = ({ route, visible, onMinimize, onFinished }: Props) => {
                 {englishName}
               </Text>
             )}
+
+            {adminCall && <AdminCallBadge isCaller={isCaller} />}
 
             <View
               style={[

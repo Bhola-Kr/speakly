@@ -34,6 +34,15 @@ export const authenticatedUid = async (req: Request) => {
 };
 
 export const requireAdmin = async (uid: string) => {
+    const snapshot = await admin
+      .database()
+      .ref(`${DATA_ROOT}/users/${uid}/isAdmin`)
+      .once('value');
+    const role = snapshot.val();
+    if (role === true) return;
+    if (role != null) throw new Error('FORBIDDEN');
+  
+  // Existing claim-based admins may not have a database role yet.
   const user = await admin.auth().getUser(uid);
   if (user.customClaims?.admin !== true) throw new Error('FORBIDDEN');
 };

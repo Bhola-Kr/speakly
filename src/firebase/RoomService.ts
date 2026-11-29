@@ -69,6 +69,7 @@ export interface UserInfo {
 export interface Room {
   roomId: string;
   currentCallId: string;
+  adminCall?: true | null;
   agora: {
     appId?: string;
     channelName?: string;
@@ -187,6 +188,7 @@ class RoomService {
             ...room,
             status: 'waiting',
             currentCallId: '',
+            adminCall: null,
             male: null,
             callStartedAt: null,
             chargedAmount: null,
@@ -467,6 +469,7 @@ class RoomService {
       }
       room.status = 'calling';
       room.currentCallId = callId;
+      room.adminCall = null;
       room.callRequestedAt = Date.now();
       room.ringExpiresAt = null;
       room.callPushStatus = 'pending';
@@ -526,11 +529,26 @@ class RoomService {
     }
 
     const claimedRoom = transaction.snapshot.val() as Room;
+    this.requestIncomingCallPush(claimedRoom);
+    return claimedRoom;
+  }
+
+  async callHostAsAdmin(hostUid: string) {
+    const callId = database().ref('callHistory').push().key;
+    if (!callId) throw new Error('Unable to create call.');
+    const { room } = await Api.createAdminCall(callId, hostUid);
+    this.requestIncomingCallPush(room);
+    return room;
+  }
+
+  private requestIncomingCallPush(claimedRoom: Room) {
+    const { currentCallId: callId, female: { uid: femaleUid }, male } = claimedRoom;
+    const roomRef = database().ref(`rooms/${femaleUid}`);
     sendIncomingCallPush({
       recipientUid: femaleUid,
       femaleUid,
       callId,
-      callerName: String(male?.profile?.name || 'Someone'),
+      callerName: String(male?.name || 'Someone'),
     })
       .then(response => {
         if (!response?.success) return;
@@ -561,7 +579,6 @@ class RoomService {
           console.warn('Unable to record call push failure:', updateError),
         );
       });
-    return claimedRoom;
   }
 
   listenIncomingCall(femaleUid: string, callback: (room: Room) => void) {
