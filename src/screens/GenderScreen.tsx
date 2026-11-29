@@ -81,6 +81,10 @@ const GenderScreen: React.FC<Props> = ({ navigation, route }) => {
       });
 
       if (selectedRole === 'expert') {
+        if (route.params?.hostApproved && (await authData.getUser(user.uid))?.isExpert === true) {
+          navigation.reset({ index: 0, routes: [{ name: 'FemaleBottomTabs' }] });
+          return;
+        }
         navigation.reset({
           index: 0,
           routes: [

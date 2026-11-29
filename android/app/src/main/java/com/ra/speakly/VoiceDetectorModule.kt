@@ -42,6 +42,11 @@ class VoiceDetectorModule(
     @ReactMethod
     fun startRecording(
         promise: Promise
+    ) = startCapture(null, promise)
+
+    private fun startCapture(
+        sampleLimit: Int?,
+        promise: Promise
     ) {
 
         if (
@@ -121,15 +126,19 @@ class VoiceDetectorModule(
                         if (read > 0) {
 
                             synchronized(lock) {
-
-                                for (i in 0 until read) {
-
+                                val count = sampleLimit?.let { min(read, it - recordedSamples.size) } ?: read
+                                for (i in 0 until count) {
                                     recordedSamples.add(
                                         buffer[i]
                                     )
-
                                 }
-
+                            }
+                            if (sampleLimit != null && recordedSamples.size >= sampleLimit) {
+                                try {
+                                    recorder.stop()
+                                } catch (_: IllegalStateException) {
+                                }
+                                break
                             }
 
                         }
@@ -152,7 +161,18 @@ class VoiceDetectorModule(
     }
 
     @ReactMethod
+    fun startVoiceSample(promise: Promise) = startCapture(sampleRate * 5, promise)
+
+    @ReactMethod
+    fun stopVoiceSample(promise: Promise) = finishRecording(sampleRate * 5, promise)
+
+    @ReactMethod
 fun stopAndVerify(
+    promise: Promise
+) = finishRecording(null, promise)
+
+private fun finishRecording(
+    sampleLimit: Int?,
     promise: Promise
 ) {
 
@@ -187,7 +207,8 @@ fun stopAndVerify(
             val audioData: ShortArray =
                 synchronized(lock) {
 
-                    recordedSamples.toShortArray()
+                    if (sampleLimit == null) recordedSamples.toShortArray()
+                    else recordedSamples.take(sampleLimit).toShortArray()
 
                 }
 

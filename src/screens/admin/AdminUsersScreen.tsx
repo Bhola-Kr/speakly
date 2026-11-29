@@ -16,6 +16,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import auth from '@react-native-firebase/auth';
 import { scopedDatabase as database } from '../../firebase/firebase';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import Ionicons from 'react-native-vector-icons/Ionicons';
@@ -27,9 +28,7 @@ import {
   WithdrawalRequest,
 } from '../../firebase/expertEarnings';
 import {
-  fetchExpertCompensationForAdmin,
   fetchUserPaymentHistoryForAdmin,
-  saveExpertCompensation,
   sendExpertApprovalNotification,
 } from '../../api/calls';
 import type { PaymentTransaction } from '../../api/api';
@@ -875,11 +874,15 @@ export const AdminUsersScreen = ({ navigation }: any) => {
     let expertRate = '';
     if (item.isExpert === true) {
       try {
-        const compensation = await fetchExpertCompensationForAdmin(uid);
-        const configuredRate = Number(compensation.data.callRatePerMinute);
-        if (Number.isFinite(configuredRate) && configuredRate > 0) {
-          expertRate = String(configuredRate);
-        }
+        const snapshot = await database()
+          .ref(`expertCompensation/${uid}/callRatePerMinute`)
+          .once('value');
+        const configuredRate = Number(snapshot.val());
+        expertRate = String(
+          Number.isFinite(configuredRate) && configuredRate > 0
+            ? configuredRate
+            : DEFAULT_EXPERT_CALL_RATE_PER_MINUTE,
+        );
       } catch (loadError) {
         console.warn('Unable to load expert compensation rate:', loadError);
       }
@@ -967,8 +970,7 @@ export const AdminUsersScreen = ({ navigation }: any) => {
   };
 
   const saveUser = async () => {
-    if (!selectedUid || !editingUser || saving) return;
-    let profileSaved = false;
+    if (!allowed || !selectedUid || !editingUser || saving) return;
     try {
       setSaving(true);
       setError('');
@@ -1018,6 +1020,15 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           : savedExpertRate,
         avatarId: String(avatarId),
       };
+      const rateUpdates: Record<string, string | number> = {};
+      if (expertRateChanged) {
+        const adminUid = auth().currentUser?.uid;
+        if (!adminUid) throw new Error('Sign in again to update the host earning rate.');
+        const compensationPath = `expertCompensation/${selectedUid}`;
+        rateUpdates[`${compensationPath}/callRatePerMinute`] = expertCallRatePerMinute;
+        rateUpdates[`${compensationPath}/updatedAt`] = Date.now();
+        rateUpdates[`${compensationPath}/updatedBy`] = adminUid;
+      }
       await database()
         .ref()
         .update({
@@ -1033,22 +1044,18 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           [`users/${selectedUid}/verification/voiceVerified`]:
             editingUser.voiceVerified,
           [`users/${selectedUid}/wallet/balance`]: balance,
+          ...rateUpdates,
         });
-      profileSaved = true;
       updateLocalUser(selectedUid, normalized);
       setEditingUser(normalized);
       if (expertRateChanged) {
-        await saveExpertCompensation(selectedUid, expertCallRatePerMinute);
         setSavedExpertRate(normalized.expertCallRatePerMinute);
       }
       Alert.alert('Saved', 'The user was updated successfully.');
     } catch (saveError: any) {
       const message = readableError(saveError, 'Unable to update this user.');
       setError(message);
-      Alert.alert(
-        profileSaved ? 'Profile Saved' : 'Update Failed',
-        profileSaved ? `Host earning rate was not saved. ${message}` : message,
-      );
+      Alert.alert('Update Failed', message);
     } finally {
       setSaving(false);
     }
@@ -1398,11 +1405,6 @@ export const AdminUsersScreen = ({ navigation }: any) => {
           >
             Balance: ₹{Number.isFinite(currentBalance) ? currentBalance.toFixed(2) : '0.00'}
           </Text>
-          {isExpertAccount && preferredLanguage ? (
-            <Text style={styles.userLanguage} numberOfLines={1}>
-              Host language: {preferredLanguage}
-            </Text>
-          ) : null}
           {isExpertAccount ? (
             <Text style={styles.userEarnings} numberOfLines={1}>
               Earnings: ₹{availableEarnings} available · ₹{totalEarnings} total

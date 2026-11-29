@@ -2,7 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
+  Keyboard,
   Modal,
+  Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -15,6 +19,14 @@ import Colors from '../../constants/colors';
 import { maleAvatars } from '../../constants/constants';
 import { sendOtp, verifyMSGOtp } from '../../api/calls';
 import authData from '../../firebase/authData';
+import { AudioVerification } from '../AudioVerificationScreen';
+import { databaseRef } from '../../firebase/firebase';
+import {
+  createExpertApplicationDraft,
+  getApprovedExpertRoute,
+  getExpertVerificationParams,
+  hasExpertVerificationToResume,
+} from '../../utils/expertOnboarding';
 import {
   createAnonymousName,
   createAnonymousNameFromPhone,
@@ -28,7 +40,12 @@ import {
 type Props = {
   visible: boolean;
   onClose: () => void;
-  onAuthenticated: (isExpert: boolean) => void | Promise<void>;
+  onAuthenticated: (expertRoute?: {
+    name: string;
+    params?: object;
+  }) => void | Promise<void>;
+  onVerificationComplete: (route: { name: string; params?: object }) => void;
+  initialVerification?: ReturnType<typeof getExpertVerificationParams>;
   onOpenTerms: () => void;
   onOpenPrivacy: () => void;
   offerActive: boolean;
@@ -41,6 +58,8 @@ const GuestLoginModal = ({
   visible,
   onClose,
   onAuthenticated,
+  onVerificationComplete,
+  initialVerification,
   onOpenTerms,
   onOpenPrivacy,
   offerActive,
@@ -49,6 +68,11 @@ const GuestLoginModal = ({
   hostName,
 }: Props) => {
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
+  const [role, setRole] = useState<'learner' | 'expert'>('learner');
+  const joiningAsExpert = role === 'expert';
+  const [otpVerification, setOtpVerification] =
+    useState<ReturnType<typeof getExpertVerificationParams>>();
+  const verification = otpVerification ?? initialVerification;
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState('');
   const [requestId, setRequestId] = useState('');
@@ -60,6 +84,8 @@ const GuestLoginModal = ({
     if (visible) trackLoginModalEvent('LoginModalOpened');
     if (!visible) {
       setStep('phone');
+      setRole('learner');
+      setOtpVerification(undefined);
       setOtp('');
       setRequestId('');
       setLoading(false);
@@ -102,7 +128,17 @@ const GuestLoginModal = ({
       const firebaseUser = await authData.loginWithCustomToken(response.token);
       const existing = await authData.getUser(firebaseUser.uid);
       const isNewUser = !existing;
-      if (!existing) {
+      let account = existing;
+      if (joiningAsExpert && !existing) {
+        await authData.createUser(
+          firebaseUser,
+          '',
+          'expert',
+          'English',
+          createExpertApplicationDraft(firebaseUser.uid),
+        );
+        account = await authData.getUser(firebaseUser.uid);
+      } else if (!existing) {
         const randomAvatarId =
           maleAvatars[Math.floor(Math.random() * maleAvatars.length)].id;
         await authData.createUser(firebaseUser, 'male', 'learner', 'English');
@@ -117,6 +153,23 @@ const GuestLoginModal = ({
           supportedLanguages: ['English'],
         });
       }
+      if (
+        joiningAsExpert &&
+        account?.isExpert !== true &&
+        !hasExpertVerificationToResume(account) &&
+        account?.expertApplication?.status !== 'approved'
+      ) {
+        const application = await databaseRef(
+          `users/${firebaseUser.uid}/expertApplication`,
+        ).transaction(current => {
+          if (['pending', 'approved'].includes(current?.status)) return;
+          return createExpertApplicationDraft(firebaseUser.uid);
+        });
+        account = { ...account, expertApplication: application.snapshot.val() };
+      }
+      const verificationParams = hasExpertVerificationToResume(account)
+        ? getExpertVerificationParams(account)
+        : undefined;
       trackGuestAuthentication(
         firebaseUser.uid,
         existing?.isExpert === true,
@@ -124,7 +177,21 @@ const GuestLoginModal = ({
         isNewUser,
         { ...metaUserSourceFromRecord(existing), phone: `91${phone}` },
       );
-      await onAuthenticated(existing?.isExpert === true);
+      if (verificationParams?.quick) {
+        Keyboard.dismiss();
+        setOtpVerification(verificationParams);
+      } else if (verificationParams) {
+        await onAuthenticated({
+          name: 'AudioVerification',
+          params: verificationParams,
+        });
+      } else {
+        await onAuthenticated(
+          account?.isExpert === true
+            ? getApprovedExpertRoute(account, firebaseUser)
+            : undefined,
+        );
+      }
     } catch (error: any) {
       trackLoginModalEvent('LoginOtpVerificationFailed', {
         method: 'phone_otp',
@@ -137,7 +204,7 @@ const GuestLoginModal = ({
   };
 
   const loginWithGoogle = async () => {
-    if (loading) return;
+    if (loading || joiningAsExpert) return;
     trackLoginModalEvent('LoginMethodSelected', { method: 'google' });
     try {
       setLoading(true);
@@ -174,7 +241,11 @@ const GuestLoginModal = ({
           name: record.name || firebaseUser.displayName,
         },
       );
-      await onAuthenticated(existing?.isExpert === true);
+      await onAuthenticated(
+        existing?.isExpert === true
+          ? getApprovedExpertRoute(existing, firebaseUser)
+          : undefined,
+      );
     } catch (error: any) {
       trackLoginModalEvent('LoginGoogleFailed', { method: 'google' });
       Alert.alert('Google login failed', error?.message || 'Please try again.');
@@ -190,168 +261,261 @@ const GuestLoginModal = ({
       transparent
       animationType="fade"
       statusBarTranslucent
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        if (!loading && !verification) onClose();
+      }}
     >
-      <View style={styles.overlay}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={styles.overlay}
+      >
         <TouchableOpacity
           activeOpacity={1}
+          disabled={loading || Boolean(verification)}
           style={StyleSheet.absoluteFill}
           onPress={() => {
             trackLoginModalEvent('LoginModalDismissed', { method: 'backdrop' });
             onClose();
           }}
         />
-        <View style={styles.card}>
-          <View style={styles.topRow}>
-            <View style={styles.icon}>
-              <MaterialCommunityIcons
-                name="account-circle-outline"
-                size={24}
-                color={Colors.primary}
-              />
-            </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeButton}>
-              <MaterialCommunityIcons
-                name="close"
-                size={23}
-                color={Colors.subText}
-              />
-            </TouchableOpacity>
-          </View>
-
-          <Text style={styles.title}>
-            {step === 'phone'
-              ? hostName
-                ? `Sign in to call ${hostName}`
-                : 'Sign in to start your free call'
-              : 'Enter your OTP'}
-          </Text>
-          <Text style={styles.subtitle}>
-            {step === 'phone'
-              ? offerActive && offerAmount > 0
-                ? `Claim ₹${offerAmount} free · Talk for ${offerFreeMinutes} minutes · No subscription`
-                : 'Sign in to start talking · No subscription'
-              : `We sent a 4-digit code to +91 ${phone}.`}
-          </Text>
-          <View style={styles.privacyNote}>
-            <MaterialCommunityIcons
-              name="shield-lock-outline"
-              size={17}
-              color={Colors.primary}
-            />
-            <Text style={styles.privacyText}>
-              Your number stays private and is never shared during calls.
-            </Text>
-          </View>
-
-          {step === 'phone' ? (
-            <View style={styles.inputRow}>
-              <Text style={styles.prefix}>+91</Text>
-              <TextInput
-                value={phone}
-                onChangeText={value =>
-                  setPhone(value.replace(/\D/g, '').slice(0, 10))
-                }
-                placeholder="Mobile number"
-                placeholderTextColor={Colors.placeholder}
-                keyboardType="number-pad"
-                autoFocus
-                style={styles.input}
-              />
-            </View>
-          ) : (
-            <TextInput
-              ref={otpRef}
-              value={otp}
-              onChangeText={value =>
-                setOtp(value.replace(/\D/g, '').slice(0, 4))
-              }
-              placeholder="4-digit OTP"
-              placeholderTextColor={Colors.placeholder}
-              keyboardType="number-pad"
-              maxLength={4}
-              style={[styles.inputRow, styles.otpInput]}
-            />
-          )}
-
-          <TouchableOpacity
-            disabled={
-              loading ||
-              (step === 'phone' ? phone.length !== 10 : otp.length !== 4)
-            }
-            onPress={step === 'phone' ? requestOtp : verifyOtp}
-            style={[
-              styles.primaryButton,
-              (loading ||
-                (step === 'phone' ? phone.length !== 10 : otp.length !== 4)) &&
-                styles.primaryButtonDisabled,
-            ]}
-          >
-            {loading && authMethod === 'phone' ? (
-              <ActivityIndicator color={Colors.white} />
+        <ScrollView
+          key={verification ? 'verification' : 'login'}
+          keyboardShouldPersistTaps="handled"
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+        >
+          <View style={styles.card}>
+            {verification ? (
+              visible && (
+                <AudioVerification
+                  params={verification}
+                  onComplete={onVerificationComplete}
+                  embedded
+                />
+              )
             ) : (
-              <Text style={styles.primaryText}>
-                {step === 'phone' ? 'Get OTP' : 'Verify & Start Call'}
-              </Text>
-            )}
-          </TouchableOpacity>
-
-          {step === 'phone' && (
-            <>
-              <View style={styles.dividerRow}>
-                <View style={styles.dividerLine} />
-                <Text style={styles.dividerText}>or</Text>
-                <View style={styles.dividerLine} />
-              </View>
-              <TouchableOpacity
-                accessibilityRole="button"
-                accessibilityLabel="Sign in with Google"
-                disabled={loading}
-                onPress={loginWithGoogle}
-                activeOpacity={0.82}
-                style={[
-                  styles.googleButton,
-                  loading && styles.googleButtonDisabled,
-                ]}
-              >
-                <View style={styles.googleIconWrap}>
-                  {loading && authMethod === 'google' ? (
-                    <ActivityIndicator size="small" color="#4285F4" />
-                  ) : (
+              <>
+                <View style={styles.topRow}>
+                  <View style={styles.icon}>
                     <MaterialCommunityIcons
-                      name="google"
-                      size={21}
-                      color="#4285F4"
+                      name="account-circle-outline"
+                      size={24}
+                      color={Colors.primary}
                     />
-                  )}
+                  </View>
+                  <TouchableOpacity
+                    disabled={loading}
+                    onPress={onClose}
+                    style={styles.closeButton}
+                  >
+                    <MaterialCommunityIcons
+                      name="close"
+                      size={23}
+                      color={Colors.subText}
+                    />
+                  </TouchableOpacity>
                 </View>
-                <Text style={styles.googleButtonText}>
-                  Continue with Google
-                </Text>
-                <View style={styles.googleButtonSpacer} />
-              </TouchableOpacity>
-            </>
-          )}
 
-          {step === 'otp' && (
-            <TouchableOpacity onPress={() => setStep('phone')}>
-              <Text style={styles.changeNumber}>Change number</Text>
-            </TouchableOpacity>
-          )}
-          <Text style={styles.legal}>
-            By continuing, you agree to Speakly 121’s
-          </Text>
-          <View style={styles.legalLinks}>
-            <TouchableOpacity accessibilityRole="link" onPress={onOpenTerms}>
-              <Text style={styles.legalLink}>Terms & Conditions</Text>
-            </TouchableOpacity>
-            <Text style={styles.legalSeparator}>and</Text>
-            <TouchableOpacity accessibilityRole="link" onPress={onOpenPrivacy}>
-              <Text style={styles.legalLink}>Privacy Policy</Text>
-            </TouchableOpacity>
+                <Text style={styles.title}>
+                  {step === 'phone'
+                    ? joiningAsExpert
+                      ? 'Join as an expert'
+                      : hostName
+                      ? `Sign in to call ${hostName}`
+                      : 'Sign in to start your free call'
+                    : 'Enter your OTP'}
+                </Text>
+                <Text style={styles.subtitle}>
+                  {step === 'phone'
+                    ? joiningAsExpert
+                      ? 'Verify your phone to apply as a host.'
+                      : offerActive && offerAmount > 0
+                      ? `Claim ₹${offerAmount} free · Talk for ${offerFreeMinutes} minutes · No subscription`
+                      : 'Sign in to start talking · No subscription'
+                    : `We sent a 4-digit code to +91 ${phone}.`}
+                </Text>
+                {step === 'phone' && (
+                  <View style={styles.roleRow}>
+                    {(['learner', 'expert'] as const).map(option => (
+                      <TouchableOpacity
+                        key={option}
+                        accessibilityRole="radio"
+                        accessibilityState={{
+                          checked: role === option,
+                          disabled: loading,
+                        }}
+                        disabled={loading}
+                        onPress={() => setRole(option)}
+                        style={[
+                          styles.roleButton,
+                          role === option && styles.roleButtonSelected,
+                        ]}
+                      >
+                        <Text style={styles.roleText}>
+                          {option === 'expert' ? 'Expert' : 'Caller'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
+                {joiningAsExpert && step === 'phone' ? (
+                  <View style={styles.privacyNote}>
+                    <MaterialCommunityIcons
+                      name="microphone-outline"
+                      size={17}
+                      color={Colors.primary}
+                      importantForAccessibility="no"
+                    />
+                    <Text style={styles.privacyText}>
+                      Audio verification is required. After OTP, agree to be
+                      contacted and submit a 5-second voice sample. A Speakly
+                      admin will review it before you can host calls.
+                    </Text>
+                  </View>
+                ) : !joiningAsExpert ? (
+                  <View style={styles.privacyNote}>
+                    <MaterialCommunityIcons
+                      name="shield-lock-outline"
+                      size={17}
+                      color={Colors.primary}
+                    />
+                    <Text style={styles.privacyText}>
+                      Your number stays private and is never shared during
+                      calls.
+                    </Text>
+                  </View>
+                ) : null}
+
+                {step === 'phone' ? (
+                  <View style={styles.inputRow}>
+                    <Text style={styles.prefix}>+91</Text>
+                    <TextInput
+                      value={phone}
+                      onChangeText={value =>
+                        setPhone(value.replace(/\D/g, '').slice(0, 10))
+                      }
+                      placeholder="Mobile number"
+                      placeholderTextColor={Colors.placeholder}
+                      keyboardType="number-pad"
+                      autoFocus
+                      style={styles.input}
+                    />
+                  </View>
+                ) : (
+                  <TextInput
+                    ref={otpRef}
+                    value={otp}
+                    onChangeText={value =>
+                      setOtp(value.replace(/\D/g, '').slice(0, 4))
+                    }
+                    placeholder="4-digit OTP"
+                    placeholderTextColor={Colors.placeholder}
+                    keyboardType="number-pad"
+                    maxLength={4}
+                    style={[styles.inputRow, styles.otpInput]}
+                  />
+                )}
+
+                <TouchableOpacity
+                  disabled={
+                    loading ||
+                    (step === 'phone' ? phone.length !== 10 : otp.length !== 4)
+                  }
+                  onPress={step === 'phone' ? requestOtp : verifyOtp}
+                  style={[
+                    styles.primaryButton,
+                    (loading ||
+                      (step === 'phone'
+                        ? phone.length !== 10
+                        : otp.length !== 4)) &&
+                      styles.primaryButtonDisabled,
+                  ]}
+                >
+                  {loading && authMethod === 'phone' ? (
+                    <ActivityIndicator color={Colors.white} />
+                  ) : (
+                    <Text style={styles.primaryText}>
+                      {step === 'phone'
+                        ? 'Get OTP'
+                        : joiningAsExpert
+                        ? 'Verify & Continue'
+                        : 'Verify & Start Call'}
+                    </Text>
+                  )}
+                </TouchableOpacity>
+
+                {step === 'phone' && !joiningAsExpert && (
+                  <>
+                    <View style={styles.dividerRow}>
+                      <View style={styles.dividerLine} />
+                      <Text style={styles.dividerText}>or</Text>
+                      <View style={styles.dividerLine} />
+                    </View>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel="Sign in with Google"
+                      disabled={loading}
+                      onPress={loginWithGoogle}
+                      activeOpacity={0.82}
+                      style={[
+                        styles.googleButton,
+                        loading && styles.googleButtonDisabled,
+                      ]}
+                    >
+                      <View style={styles.googleIconWrap}>
+                        {loading && authMethod === 'google' ? (
+                          <ActivityIndicator size="small" color="#4285F4" />
+                        ) : (
+                          <MaterialCommunityIcons
+                            name="google"
+                            size={21}
+                            color="#4285F4"
+                          />
+                        )}
+                      </View>
+                      <Text style={styles.googleButtonText}>
+                        Continue with Google
+                      </Text>
+                      <View style={styles.googleButtonSpacer} />
+                    </TouchableOpacity>
+                  </>
+                )}
+
+                {step === 'otp' && (
+                  <TouchableOpacity
+                    disabled={loading}
+                    onPress={() => {
+                      setOtp('');
+                      setRequestId('');
+                      setStep('phone');
+                    }}
+                  >
+                    <Text style={styles.changeNumber}>Change number</Text>
+                  </TouchableOpacity>
+                )}
+                <Text style={styles.legal}>
+                  By continuing, you agree to Speakly 121’s
+                </Text>
+                <View style={styles.legalLinks}>
+                  <TouchableOpacity
+                    accessibilityRole="link"
+                    onPress={onOpenTerms}
+                  >
+                    <Text style={styles.legalLink}>Terms & Conditions</Text>
+                  </TouchableOpacity>
+                  <Text style={styles.legalSeparator}>and</Text>
+                  <TouchableOpacity
+                    accessibilityRole="link"
+                    onPress={onOpenPrivacy}
+                  >
+                    <Text style={styles.legalLink}>Privacy Policy</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
           </View>
-        </View>
-      </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
     </Modal>
   );
 };
@@ -363,6 +527,23 @@ const styles = StyleSheet.create({
     padding: 20,
     backgroundColor: 'rgba(7,26,45,0.48)',
   },
+  scroll: { flexGrow: 0 },
+  scrollContent: { flexGrow: 1, justifyContent: 'center' },
+  roleRow: { flexDirection: 'row', gap: 8, marginTop: 14, marginBottom: 12 },
+  roleButton: {
+    flex: 1,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderColor: Colors.border,
+    borderWidth: 1,
+    borderRadius: 10,
+  },
+  roleButtonSelected: {
+    borderColor: Colors.primary,
+    backgroundColor: Colors.primaryLight,
+  },
+  roleText: { color: Colors.textPrimary, fontSize: 14, fontWeight: '700' },
   card: {
     width: '100%',
     maxWidth: 390,

@@ -41,7 +41,13 @@ import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityI
 import { copy } from '../../constants/strings';
 import auth from '@react-native-firebase/auth';
 import GuestLoginModal from './GuestLoginModal';
-import { isAnonymousProfileName } from '../../utils/profileValidation';
+import { hasCompletedSignup, isAnonymousProfileName } from '../../utils/profileValidation';
+import {
+  EXPERT_MODAL_SOURCE,
+  getApprovedExpertRoute,
+  getExpertVerificationParams,
+  hasExpertVerificationToResume,
+} from '../../utils/expertOnboarding';
 import { trackFirstCallOfferApplied } from '../../firebase/analytics';
 import type { CallFollowUpIntent } from '../../types/callFollowUp';
 import { CALL_RECHARGE_PROMPT_EVENT } from '../../utils/callRechargePrompt';
@@ -85,7 +91,21 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
   const [randomCalling, setRandomCalling] = useState(false);
   const [callingUserId, setCallingUserId] = useState<string | null>(null);
   const [loginVisible, setLoginVisible] = useState(
-    () => route?.params?.promptSignIn === true && !auth().currentUser,
+    () => Boolean(route?.params?.expertVerification) ||
+      (route?.params?.promptSignIn === true && !auth().currentUser),
+  );
+  const [verificationEntry, setVerificationEntry] = useState<ReturnType<typeof getExpertVerificationParams> | undefined>(
+    route?.params?.expertVerification,
+  );
+  const onVerificationComplete = useCallback(
+    (destination: { name: string; params?: object }) => {
+      setLoginVisible(false);
+      setVerificationEntry(undefined);
+      const parent = navigation.getParent();
+      if (parent && destination.name === 'Main') return;
+      (parent ?? navigation).reset({ index: 0, routes: [destination] });
+    },
+    [navigation],
   );
   const [guestPendingCall, setGuestPendingCall] = useState<any>(null);
   const [guestDestination, setGuestDestination] = useState<
@@ -167,6 +187,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
     isAnonymousProfileName(user?.profile?.name);
   const showOffer =
     (!signedIn || (Boolean(user) && user?.isExpert !== true)) &&
+    !hasExpertVerificationToResume(user) &&
     offer.active &&
     offer.amount > 0 &&
     !offerClaimed &&
@@ -386,12 +407,49 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
     setLoginVisible(true);
   }, [navigation]);
 
+  const isQuickExpert = signedIn && user?.expertApplication?.source === EXPERT_MODAL_SOURCE;
+  const expertApplicationAction = isQuickExpert
+    ? user?.isExpert === true
+      ? hasCompletedSignup(user) ? 'Open host dashboard' : 'Finish host setup'
+      : user?.expertApplication?.status === 'pending'
+        ? 'Check host application status'
+        : user?.expertApplication?.status === 'draft'
+          ? 'Continue expert verification'
+          : ''
+    : '';
+  const openExpertApplication = useCallback(() => {
+    const firebaseUser = auth().currentUser;
+    if (!firebaseUser) return;
+    if (user?.isExpert === true) {
+      onVerificationComplete(getApprovedExpertRoute(user, firebaseUser));
+    } else if (hasExpertVerificationToResume(user)) {
+      setVerificationEntry(getExpertVerificationParams(user));
+      setLoginVisible(true);
+    }
+  }, [onVerificationComplete, user]);
+
   const listHeader = useMemo(
     () => (
       <>
         <Header walletPress={walletPress} userProfilePress={userProfilePress} />
 
-        {!showProfileReminder && (
+        {expertApplicationAction && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            style={styles.profileReminder}
+            onPress={openExpertApplication}
+          >
+            <View style={styles.profileReminderIcon}>
+              <MaterialCommunityIcons name="microphone-outline" size={21} color={HOME_COLORS.tealDark} />
+            </View>
+            <Text style={[styles.profileReminderTitle, styles.profileReminderCopy]}>
+              {expertApplicationAction}
+            </Text>
+            <MaterialCommunityIcons name="chevron-right" size={20} color={HOME_COLORS.tealDark} />
+          </TouchableOpacity>
+        )}
+
+        {/* {!showProfileReminder && (
           <TouchableOpacity
             activeOpacity={0.84}
             style={styles.profileReminder}
@@ -414,7 +472,7 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
             </View>
             <Text style={styles.profileReminderAction}>Update</Text>
           </TouchableOpacity>
-        )}
+        )} */}
 
         <Banner
           randomCall={onRandomCall}
@@ -437,6 +495,8 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
       </>
     ),
     [
+      expertApplicationAction,
+      openExpertApplication,
       navigation,
       offer.active,
       offer.amount,
@@ -518,6 +578,8 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
 
       <GuestLoginModal
         visible={loginVisible}
+        initialVerification={verificationEntry}
+        onVerificationComplete={onVerificationComplete}
         hostName={String(
           guestPendingCall?.profile?.tamilName ||
             guestPendingCall?.profile?.name ||
@@ -536,9 +598,13 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
           setGuestPendingCall(null);
           setGuestDestination(null);
         }}
-        onAuthenticated={async isExpert => {
+        onAuthenticated={async expertRoute => {
+          if (expertRoute) {
+            onVerificationComplete(expertRoute);
+            return;
+          }
           let creditedBonus = 0;
-          if (!isExpert && !offerClaimed && offer.active && offer.amount > 0) {
+          if (!offerClaimed && offer.active && offer.amount > 0) {
             try {
               const creditedAmount = await claimSignupOffer();
               creditedBonus = creditedAmount;
@@ -564,10 +630,8 @@ const HomeScreen: React.FC<Props> = ({ navigation, route }) => {
             });
           }
           navigation.reset({
-            index: isExpert ? 0 : learnerRoutes.length - 1,
-            routes: [
-              ...(isExpert ? [{ name: 'FemaleBottomTabs' }] : learnerRoutes),
-            ],
+            index: learnerRoutes.length - 1,
+            routes: learnerRoutes,
           });
           if (creditedBonus > 0) {
             setTimeout(() => {

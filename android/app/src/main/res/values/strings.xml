@@ -1,5 +1,8 @@
 <resources>
     <string name="app_name">Speakly 121</string>
+    <string name="incoming_voice_call">Incoming voice call</string>
+    <string name="incoming_call_decline">Decline</string>
+    <string name="incoming_call_accept">Accept</string>
     <string name="facebook_app_id">1674665194000370</string>
     <string name="facebook_client_token">f09e92fb305d81235d9389e4cae9655c</string>
     <string name="facebook_app_name">Speakly 121</string>

@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -22,6 +28,11 @@ import VoiceDetector, { VoiceResult } from './voiceDetector';
 import { databaseRef } from '../firebase/firebase';
 import { notifyAdminsOfExpertApplication } from '../api/calls';
 import { copy } from '../constants/strings';
+import {
+  EXPERT_MODAL_SOURCE,
+  getApprovedExpertRoute,
+  getExpertVerificationParams,
+} from '../utils/expertOnboarding';
 
 const REVIEW_WINDOW_MS = 30 * 60 * 1000;
 const MIN_RECORDING_SECONDS = 5;
@@ -39,37 +50,70 @@ const PROMPTS: Record<string, string> = {
   Bangla: HOST_VERIFICATION_PROMPT,
 };
 
-type ApplicationStatus = 'idle' | 'recording' | 'uploading' | 'pending';
+type ApplicationStatus =
+  | 'idle'
+  | 'recording'
+  | 'ready'
+  | 'uploading'
+  | 'pending';
 
-const AudioVerificationScreen = ({ navigation, route }: any) => {
-  const language = String(route.params?.language || 'English');
-  const supportedLanguages: string[] = Array.isArray(route.params?.languages)
-    ? route.params.languages
-        .map((item: unknown) => String(item))
-        .filter(Boolean)
+type ReviewRoute = { name: string; params?: object };
+
+type VerificationProps = {
+  params?: ReturnType<typeof getExpertVerificationParams>;
+  onComplete: (route: ReviewRoute) => void;
+  embedded?: boolean;
+};
+
+export const AudioVerification = ({
+  params,
+  onComplete,
+  embedded = false,
+}: VerificationProps) => {
+  const language = String(params?.language || 'English');
+  const supportedLanguages: string[] = Array.isArray(params?.languages)
+    ? params.languages.map((item: unknown) => String(item)).filter(Boolean)
     : [language];
-  const prompt = PROMPTS[language] || PROMPTS.English;
-  const [status, setStatus] = useState<ApplicationStatus>('idle');
+  const quick = params?.quick === true;
+  const prompt = quick
+    ? 'Hello, I’d like to join Speakly 121 as a host.'
+    : PROMPTS[language] || PROMPTS.English;
+  const recordingLimit = quick ? MIN_RECORDING_SECONDS : MAX_RECORDING_SECONDS;
+  const [status, setStatus] = useState<ApplicationStatus>(
+    params?.pendingReview ? 'pending' : 'idle',
+  );
   const [seconds, setSeconds] = useState(0);
-  const [submittedAt, setSubmittedAt] = useState(0);
-  const [reviewDueAt, setReviewDueAt] = useState(0);
+  const [submittedAt, setSubmittedAt] = useState(
+    params?.pendingReview?.submittedAt ?? 0,
+  );
+  const [reviewDueAt, setReviewDueAt] = useState(
+    params?.pendingReview?.reviewDueAt ?? 0,
+  );
   const [contactConsent, setContactConsent] = useState(false);
+  const [sample, setSample] = useState<VoiceResult | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recordingStartedAtRef = useRef(0);
   const isStoppingRef = useRef(false);
+  const isStartingRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const mountedRef = useRef(false);
   const stopAndSubmitRecordingRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
-    const subscription = BackHandler.addEventListener(
-      'hardwareBackPress',
-      () => true,
-    );
-    return () => subscription.remove();
-  }, []);
+    mountedRef.current = true;
+    const subscription = embedded
+      ? undefined
+      : BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => {
+      mountedRef.current = false;
+      subscription?.remove();
+    };
+  }, [embedded]);
 
   useEffect(() => {
     const currentUser = auth().currentUser;
     if (!currentUser) return;
+    let active = true;
     const ref = databaseRef(`users/${currentUser.uid}/expertApplication`);
     const listener = ref.on('value', snapshot => {
       const application = snapshot.val();
@@ -78,16 +122,25 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
         setReviewDueAt(Number(application.reviewDueAt || 0));
         setStatus('pending');
       } else if (application?.status === 'approved') {
-        navigation.reset({
-          index: 0,
-          routes: [{ name: 'FemaleBottomTabs' }],
-        });
+        databaseRef(`users/${currentUser.uid}`)
+          .once('value')
+          .then(account => {
+            if (active && account.val()?.isExpert === true) {
+              onComplete(getApprovedExpertRoute(account.val(), currentUser));
+            }
+          })
+          .catch(error =>
+            console.warn('Unable to open approved host account:', error),
+          );
       } else if (application?.status === 'rejected') {
-        navigation.reset({ index: 0, routes: [{ name: 'Main' }] });
+        onComplete({ name: 'Main' });
       }
     });
-    return () => ref.off('value', listener);
-  }, [navigation]);
+    return () => {
+      active = false;
+      ref.off('value', listener);
+    };
+  }, [onComplete]);
 
   const reviewMessage = useMemo(() => {
     if (!reviewDueAt) return 'Your host application is waiting for review.';
@@ -122,6 +175,25 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     }
 
     setStatus('uploading');
+    const account = (
+      await databaseRef(`users/${currentUser.uid}`).once('value')
+    ).val();
+    if (
+      account?.isExpert === true ||
+      account?.expertApplication?.status === 'pending'
+    ) {
+      if (account?.isExpert === true) {
+        onComplete(getApprovedExpertRoute(account, currentUser));
+      } else if (account.expertApplication.status === 'pending') {
+        setSubmittedAt(Number(account.expertApplication.submittedAt || 0));
+        setReviewDueAt(Number(account.expertApplication.reviewDueAt || 0));
+        setStatus('pending');
+      }
+      return;
+    }
+    if (account?.expertApplication?.status === 'approved') {
+      throw new Error('This host application was already reviewed.');
+    }
     const now = Date.now();
     const dueAt = now + REVIEW_WINDOW_MS;
     const storagePath = `expert-verifications/${currentUser.uid}/${now}.wav`;
@@ -134,6 +206,7 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     const application = {
       uid: currentUser.uid,
       status: 'pending',
+      ...(quick ? { source: EXPERT_MODAL_SOURCE } : {}),
       language,
       verificationLanguage: language,
       supportedLanguages,
@@ -150,17 +223,31 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     await databaseRef().update({
       [`expertApplications/${currentUser.uid}`]: application,
       [`users/${currentUser.uid}/expertApplication`]: application,
-      [`users/${currentUser.uid}/isExpert`]: false,
-      [`users/${currentUser.uid}/verification/voiceVerified`]: false,
       [`users/${currentUser.uid}/profile/supportedLanguages`]:
         supportedLanguages,
     });
-    await notifyAdminsOfExpertApplication().catch(error =>
-      console.warn('Unable to notify administrators:', error),
-    );
     setSubmittedAt(now);
     setReviewDueAt(dueAt);
     setStatus('pending');
+    notifyAdminsOfExpertApplication().catch(error =>
+      console.warn('Unable to notify administrators:', error),
+    );
+  };
+
+  const sendSample = async () => {
+    if (!sample || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    try {
+      await submitRecording(sample);
+    } catch (error: any) {
+      setStatus('ready');
+      Alert.alert(
+        'Unable to submit recording',
+        error?.message || 'Please try again.',
+      );
+    } finally {
+      isSubmittingRef.current = false;
+    }
   };
 
   const stopAndSubmitRecording = async () => {
@@ -173,8 +260,20 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     }
 
     try {
-      const result = await VoiceDetector.stopAndVerify();
-      await submitRecording(result);
+      const result = await VoiceDetector.stopAndVerify(quick);
+      if (!mountedRef.current) return;
+      if (quick) {
+        if (
+          !result.localUri ||
+          Number(result.durationMs || 0) < MIN_RECORDING_SECONDS * 1000
+        ) {
+          throw new Error('Please record a full five-second sample.');
+        }
+        setSample(result);
+        setStatus('ready');
+      } else {
+        await submitRecording(result);
+      }
     } catch (error: any) {
       setStatus('idle');
       Alert.alert(
@@ -193,7 +292,7 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
       return;
     }
 
-    if (status !== 'idle') return;
+    if (status !== 'idle' || isStartingRef.current) return;
     if (!contactConsent) {
       Alert.alert(
         'Consent Required',
@@ -202,10 +301,15 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
       return;
     }
 
+    isStartingRef.current = true;
     try {
       if (!(await requestPermission()))
         throw new Error('Microphone permission is required.');
-      await VoiceDetector.startRecording();
+      await VoiceDetector.startRecording(quick);
+      if (!mountedRef.current) {
+        await VoiceDetector.stopAndVerify(quick).catch(() => undefined);
+        return;
+      }
       recordingStartedAtRef.current = Date.now();
       isStoppingRef.current = false;
       setSeconds(0);
@@ -216,6 +320,8 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
         'Unable to start recording',
         error?.message || 'Please try again.',
       );
+    } finally {
+      isStartingRef.current = false;
     }
   };
 
@@ -223,13 +329,15 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     if (status !== 'recording') return;
 
     const updateTimer = () => {
+      const elapsed = Date.now() - recordingStartedAtRef.current;
       const elapsedSeconds = Math.min(
-        MAX_RECORDING_SECONDS,
-        Math.floor((Date.now() - recordingStartedAtRef.current) / 1000),
+        recordingLimit,
+        Math.floor(elapsed / 1000),
       );
       setSeconds(elapsedSeconds);
 
-      if (elapsedSeconds >= MAX_RECORDING_SECONDS) {
+      // Give the native input buffer time to finish the last five-second frame.
+      if (elapsed >= recordingLimit * 1000 + (quick ? 250 : 0)) {
         stopAndSubmitRecordingRef.current().catch(() => undefined);
       }
     };
@@ -239,9 +347,36 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
+        VoiceDetector.stopAndVerify(quick).catch(() => undefined);
       }
     };
-  }, [status]);
+  }, [quick, recordingLimit, status]);
+
+  if (embedded && status === 'pending') {
+    return (
+      <View style={styles.modalContent}>
+        <MaterialCommunityIcons
+          name="clock-check-outline"
+          size={42}
+          color={Colors.primary}
+        />
+        <Text style={styles.modalTitle}>
+          Your account is under verification
+        </Text>
+        <Text style={styles.modalMessage}>
+          Your voice sample was sent for review. We’ll notify you if your
+          application is approved.
+        </Text>
+        <TouchableOpacity
+          accessibilityRole="button"
+          onPress={() => onComplete({ name: 'Main' })}
+          style={styles.sendSampleButton}
+        >
+          <Text style={styles.sendSampleText}>Done</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
 
   if (status === 'pending') {
     return (
@@ -274,7 +409,9 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
             />
           </View>
 
-          <Text style={styles.pendingTitle}>{copy.host.pending}</Text>
+          <Text style={styles.pendingTitle}>
+            {quick ? 'Your account is under verification' : copy.host.pending}
+          </Text>
           <Text style={styles.pendingSubtitle}>
             Your host application has been submitted successfully.
           </Text>
@@ -340,6 +477,140 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
     );
   }
 
+  const verificationControls = (
+    <>
+      <View style={[styles.promptCard, embedded && styles.modalPrompt]}>
+        <MaterialCommunityIcons
+          name="format-quote-open"
+          size={28}
+          color={Colors.secondary}
+        />
+        <Text style={styles.prompt}>{prompt}</Text>
+      </View>
+
+      <TouchableOpacity
+        activeOpacity={0.8}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: contactConsent }}
+        disabled={status !== 'idle'}
+        onPress={() => setContactConsent(value => !value)}
+        style={[
+          styles.consentCard,
+          embedded && styles.modalConsent,
+          contactConsent && styles.consentCardSelected,
+        ]}
+      >
+        <MaterialCommunityIcons
+          name={
+            contactConsent
+              ? 'checkbox-marked-circle'
+              : 'checkbox-blank-circle-outline'
+          }
+          size={27}
+          color={contactConsent ? Colors.secondary : Colors.placeholder}
+        />
+        <Text style={styles.consentText}>
+          {quick
+            ? 'I agree that a Speakly 121 admin may contact me about my host application.'
+            : 'I choose to be contacted by the Speakly 121 team for assistance in onboarding. The team may contact opted-in Experts with setup guidance and early-host updates.'}
+        </Text>
+      </TouchableOpacity>
+
+      <View style={[styles.recordingArea, embedded && styles.modalRecording]}>
+        {status === 'uploading' ? (
+          <>
+            <ActivityIndicator size="large" color={Colors.secondary} />
+            <Text style={styles.recordHint}>Saving recording securely…</Text>
+          </>
+        ) : status === 'ready' ? (
+          <>
+            <Text style={styles.recordHint}>
+              Your 5-second sample is ready.
+            </Text>
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={sendSample}
+              style={styles.sendSampleButton}
+            >
+              <Text style={styles.sendSampleText}>Send for review</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => {
+                setSample(null);
+                setSeconds(0);
+                setStatus('idle');
+              }}
+            >
+              <Text style={styles.recordHint}>Record again</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={
+                status === 'recording'
+                  ? 'Stop recording'
+                  : 'Start voice recording'
+              }
+              style={[
+                styles.micButton,
+                embedded && styles.modalMicrophone,
+                status === 'recording' && styles.stopButton,
+                !contactConsent && styles.micButtonDisabled,
+              ]}
+              disabled={
+                (!contactConsent && status !== 'recording') ||
+                (quick && status === 'recording')
+              }
+              onPress={toggleRecording}
+            >
+              <MaterialCommunityIcons
+                name={status === 'recording' ? 'stop' : 'microphone'}
+                size={42}
+                color={Colors.white}
+              />
+            </TouchableOpacity>
+            <Text style={styles.timer}>
+              00:{String(seconds).padStart(2, '0')}
+            </Text>
+            <Text style={styles.recordHint}>
+              {status === 'recording'
+                ? `Recording stops automatically at ${recordingLimit} seconds`
+                : quick
+                ? 'Tap to record for 5 seconds'
+                : `Record ${MIN_RECORDING_SECONDS}–${MAX_RECORDING_SECONDS} seconds`}
+            </Text>
+          </>
+        )}
+      </View>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <View style={styles.modalContent}>
+        <Text style={styles.modalTitle}>Verify your voice</Text>
+        <Text style={styles.modalMessage}>
+          Give consent and record a 5-second sample for a Speakly admin to
+          review.
+        </Text>
+        {verificationControls}
+        {(status === 'idle' || status === 'ready') && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={() => {
+              if (!isStartingRef.current) onComplete({ name: 'Main' });
+            }}
+          >
+            <Text style={styles.modalLater}>Finish later</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar backgroundColor={Colors.background} barStyle="dark-content" />
@@ -347,90 +618,61 @@ const AudioVerificationScreen = ({ navigation, route }: any) => {
         <Text style={styles.eyebrow}>
           {copy.host.verification.toUpperCase()}
         </Text>
-        <Text style={styles.title}>Record in {language}</Text>
+        <Text style={styles.title}>
+          {quick ? 'Record a 5-second voice sample' : `Record in ${language}`}
+        </Text>
         <Text style={styles.subtitle}>
           Read the text naturally. An admin will listen and normally review it
           within 30 minutes.
         </Text>
 
-        <View style={styles.promptCard}>
-          <MaterialCommunityIcons
-            name="format-quote-open"
-            size={28}
-            color={Colors.secondary}
-          />
-          <Text style={styles.prompt}>{prompt}</Text>
-        </View>
-
-        <TouchableOpacity
-          activeOpacity={0.8}
-          accessibilityRole="checkbox"
-          accessibilityState={{ checked: contactConsent }}
-          disabled={status !== 'idle'}
-          onPress={() => setContactConsent(value => !value)}
-          style={[
-            styles.consentCard,
-            contactConsent && styles.consentCardSelected,
-          ]}
-        >
-          <MaterialCommunityIcons
-            name={
-              contactConsent
-                ? 'checkbox-marked-circle'
-                : 'checkbox-blank-circle-outline'
-            }
-            size={27}
-            color={contactConsent ? Colors.secondary : Colors.placeholder}
-          />
-          <Text style={styles.consentText}>
-            I choose to be contacted by the Speakly 121 team for assistance in
-            onboarding. The team may contact opted-in Experts with setup
-            guidance and early-host updates.
-          </Text>
-        </TouchableOpacity>
-
-        <View style={styles.recordingArea}>
-          {status === 'uploading' ? (
-            <>
-              <ActivityIndicator size="large" color={Colors.secondary} />
-              <Text style={styles.recordHint}>Saving recording securely…</Text>
-            </>
-          ) : (
-            <>
-              <TouchableOpacity
-                style={[
-                  styles.micButton,
-                  status === 'recording' && styles.stopButton,
-                  !contactConsent && styles.micButtonDisabled,
-                ]}
-                disabled={!contactConsent && status !== 'recording'}
-                onPress={toggleRecording}
-              >
-                <MaterialCommunityIcons
-                  name={status === 'recording' ? 'stop' : 'microphone'}
-                  size={42}
-                  color={Colors.white}
-                />
-              </TouchableOpacity>
-              <Text style={styles.timer}>
-                00:{String(seconds).padStart(2, '0')}
-              </Text>
-              <Text style={styles.recordHint}>
-                {status === 'recording'
-                  ? `Recording stops automatically at ${MAX_RECORDING_SECONDS} seconds`
-                  : `Record ${MIN_RECORDING_SECONDS}–${MAX_RECORDING_SECONDS} seconds`}
-              </Text>
-            </>
-          )}
-        </View>
+        {verificationControls}
       </ScrollView>
     </SafeAreaView>
   );
 };
 
+const AudioVerificationScreen = ({ navigation, route }: any) => {
+  const onComplete = useCallback(
+    (destination: ReviewRoute) => {
+      navigation.reset({ index: 0, routes: [destination] });
+    },
+    [navigation],
+  );
+
+  return <AudioVerification params={route.params} onComplete={onComplete} />;
+};
+
 export default AudioVerificationScreen;
 
 const styles = StyleSheet.create({
+  modalContent: { alignItems: 'center', paddingVertical: 8 },
+  modalTitle: {
+    color: Colors.textPrimary,
+    fontSize: 22,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginTop: 8,
+  },
+  modalMessage: {
+    color: Colors.textSecondary,
+    textAlign: 'center',
+    fontSize: 14,
+    lineHeight: 20,
+    marginTop: 6,
+  },
+  modalPrompt: { width: '100%', marginTop: 12 },
+  modalConsent: { width: '100%' },
+  modalRecording: { flex: 0, minHeight: 144, width: '100%', marginTop: 12 },
+  modalMicrophone: { width: 72, height: 72, borderRadius: 36 },
+  modalLater: { color: Colors.textSecondary, fontSize: 14, padding: 12 },
+  sendSampleButton: {
+    backgroundColor: Colors.primary,
+    borderRadius: 14,
+    padding: 14,
+    marginTop: 12,
+  },
+  sendSampleText: { color: Colors.white, fontWeight: '700', fontSize: 15 },
   container: { flex: 1, backgroundColor: Colors.background },
   content: { flexGrow: 1, padding: 22 },
   eyebrow: {

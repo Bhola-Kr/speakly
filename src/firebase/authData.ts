@@ -13,6 +13,7 @@ import { unregisterPushNotifications } from '../notifications/pushNotifications'
 import RoomService from './RoomService';
 import { clearMetaUser } from './analytics';
 import { databaseRef } from './firebase';
+import type { createExpertApplicationDraft } from '../utils/expertOnboarding';
 
 export type UpdateProfileData = {
   id?: string;
@@ -101,6 +102,7 @@ class AuthData {
     gender: string,
     role: 'learner' | 'expert' = 'learner',
     language = 'English',
+    expertApplication?: ReturnType<typeof createExpertApplicationDraft>,
   ) => {
     if (!user?.uid) {
       throw new Error('A valid user is required to create an account.');
@@ -126,6 +128,7 @@ class AuthData {
 
       return {
         ...existing,
+        ...(isNewAccount && expertApplication ? { expertApplication } : {}),
         uid,
         phone: phoneForRecord(existing.phone),
         email: existing.email || email,

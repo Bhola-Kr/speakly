@@ -21,6 +21,7 @@ import notifee, {
   TimestampTrigger,
 } from '@notifee/react-native';
 import { hasCompletedSignup } from '../utils/profileValidation';
+import { hasExpertVerificationToResume } from '../utils/expertOnboarding';
 import { scopedDatabase as database } from '../firebase/firebase';
 import RoomService, { type Room } from '../firebase/RoomService';
 
@@ -360,7 +361,7 @@ export function syncPushRegistration() {
 
       const userSnapshot = await database().ref(`users/${uid}`).once('value');
       const user = userSnapshot.val();
-      if (!hasCompletedSignup(user)) return false;
+      if (!hasCompletedSignup(user) && !hasExpertVerificationToResume(user)) return false;
       if (signingOut || auth().currentUser?.uid !== uid) return false;
 
       // Requesting permission can emit an AppState "active" event. Keep this
@@ -483,7 +484,8 @@ export function startPushNotifications() {
 
     profileRef = database().ref(`users/${user.uid}`);
     profileListener = snapshot => {
-      const nextAccountReady = hasCompletedSignup(snapshot.val());
+      const account = snapshot.val();
+      const nextAccountReady = hasCompletedSignup(account) || hasExpertVerificationToResume(account);
 
       // The listener watches the full user record, including fcmTokens. Only
       // sync on the transition to a completed account so our own token write

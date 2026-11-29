@@ -15,6 +15,12 @@ import { databaseRef } from '../firebase/firebase';
 import { clearMetaUser } from '../firebase/analytics';
 import type { FirebaseDatabaseTypes } from '@react-native-firebase/database';
 import { hasValidUsername } from '../utils/profileValidation';
+import {
+  EXPERT_MODAL_SOURCE,
+  getApprovedExpertRoute,
+  getExpertVerificationParams,
+  hasExpertVerificationToResume,
+} from '../utils/expertOnboarding';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import { copy } from '../constants/strings';
 import LinearGradient from 'react-native-linear-gradient';
@@ -81,6 +87,20 @@ const SplashScreen = ({ navigation }: any) => {
         const userInfo = snapshot.val();
         if (!userInfo) {
           navigateTo('GuestHome');
+          return;
+        }
+        if (hasExpertVerificationToResume(userInfo)) {
+          const verification = getExpertVerificationParams(userInfo);
+          if (verification.quick) {
+            navigateTo('GuestHome', { expertVerification: verification });
+          } else {
+            navigateTo('AudioVerification', verification);
+          }
+          return;
+        }
+        if (userInfo.isExpert === true && userInfo.expertApplication?.source === EXPERT_MODAL_SOURCE) {
+          const destination = getApprovedExpertRoute(userInfo, currentUser);
+          navigateTo(destination.name, destination.params);
           return;
         }
 

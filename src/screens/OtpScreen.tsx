@@ -23,6 +23,11 @@ import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityI
 import Colors from '../constants/colors';
 import { createAnonymousName } from '../utils/profileValidation';
 import {
+  getApprovedExpertRoute,
+  getExpertVerificationParams,
+  hasExpertVerificationToResume,
+} from '../utils/expertOnboarding';
+import {
   metaUserSourceFromRecord,
   trackLoginSuccess,
 } from '../firebase/analytics';
@@ -169,14 +174,19 @@ const OtpScreen: React.FC<Props> = ({ navigation, route }) => {
         { ...metaUserSourceFromRecord(userInfo), phone: phoneNumber },
       );
 
+      const verification = hasExpertVerificationToResume(userInfo)
+        ? getExpertVerificationParams(userInfo)
+        : undefined;
       navigation.reset({
         index: 0,
         routes: [
-          {
-            name: userInfo?.isExpert === true ? 'FemaleBottomTabs' : 'Main',
-            params:
-              userInfo?.isExpert === true ? undefined : { pendingCall },
-          },
+          userInfo?.isExpert === true
+            ? getApprovedExpertRoute(userInfo, firebaseUser)
+            : verification?.quick
+              ? { name: 'GuestHome', params: { expertVerification: verification } }
+            : verification
+              ? { name: 'AudioVerification', params: verification }
+              : { name: 'Main', params: { pendingCall } },
         ],
       });
     } catch (e: any) {

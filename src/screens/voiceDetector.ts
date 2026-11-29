@@ -15,14 +15,22 @@ export default {
   /**
    * Starts microphone recording.
    */
-  startRecording(): Promise<boolean> {
-    return VoiceDetector.startRecording();
+  startRecording(quick = false): Promise<boolean> {
+    if (!VoiceDetector)
+      return Promise.reject(
+        new Error('Voice recording is unavailable on this build.'),
+      );
+    return quick
+      ? VoiceDetector.startVoiceSample()
+      : VoiceDetector.startRecording();
   },
 
   /**
    * Stops recording and verifies the recorded voice.
    */
-  stopAndVerify(): Promise<VoiceResult> {
-    return VoiceDetector.stopAndVerify();
+  stopAndVerify(quick = false): Promise<VoiceResult> {
+    return quick
+      ? VoiceDetector.stopVoiceSample()
+      : VoiceDetector.stopAndVerify();
   },
 };
