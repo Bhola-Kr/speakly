@@ -39,6 +39,10 @@ const MIN_RECORDING_SECONDS = 5;
 const MAX_RECORDING_SECONDS = 10;
 const HOST_VERIFICATION_PROMPT =
   'Hello, I am joining Speakly 121 as a conversation host. I will welcome callers with respect and keep every conversation safe and genuine.';
+const ANDROID_VERIFICATION_PROMPT =
+  'नमस्ते! स्पीकली 121 पर आपका स्वागत है। यहाँ हम एक-दूसरे की बात ध्यान से सुनते हैं और सम्मान से बातचीत करते हैं।';
+const ANDROID_SAMPLE_PROMPT =
+  'नमस्ते! स्पीकली 121 पर आपसे बात करके मुझे खुशी होगी।';
 const PROMPTS: Record<string, string> = {
   English: HOST_VERIFICATION_PROMPT,
   Hindi: HOST_VERIFICATION_PROMPT,
@@ -75,9 +79,14 @@ export const AudioVerification = ({
     ? params.languages.map((item: unknown) => String(item)).filter(Boolean)
     : [language];
   const quick = params?.quick === true;
-  const prompt = quick
-    ? 'Hello, I’d like to join Speakly 121 as a host.'
+  const isAndroid = Platform.OS === 'android';
+  const samplePrompt = isAndroid
+    ? ANDROID_SAMPLE_PROMPT
+    : 'Hello, I’d like to join Speakly 121 as a host.';
+  const verificationPrompt = isAndroid
+    ? ANDROID_VERIFICATION_PROMPT
     : PROMPTS[language] || PROMPTS.English;
+  const prompt = quick ? samplePrompt : verificationPrompt;
   const recordingLimit = quick ? MIN_RECORDING_SECONDS : MAX_RECORDING_SECONDS;
   const [status, setStatus] = useState<ApplicationStatus>(
     params?.pendingReview ? 'pending' : 'idle',
@@ -276,6 +285,14 @@ export const AudioVerification = ({
       }
     } catch (error: any) {
       setStatus('idle');
+      if (isAndroid && error?.code === 'NO_SPEECH') {
+        setSeconds(0);
+        Alert.alert(
+          'No voice detected',
+          'Please speak clearly and record again.',
+        );
+        return;
+      }
       Alert.alert(
         'Unable to submit recording',
         error?.message || 'Please try again.',
@@ -619,7 +636,11 @@ export const AudioVerification = ({
           {copy.host.verification.toUpperCase()}
         </Text>
         <Text style={styles.title}>
-          {quick ? 'Record a 5-second voice sample' : `Record in ${language}`}
+          {quick
+            ? 'Record a 5-second voice sample'
+            : isAndroid
+            ? 'Record your voice'
+            : `Record in ${language}`}
         </Text>
         <Text style={styles.subtitle}>
           Read the text naturally. An admin will listen and normally review it

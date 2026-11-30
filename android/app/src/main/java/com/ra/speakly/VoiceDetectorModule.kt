@@ -215,71 +215,13 @@ private fun finishRecording(
             val totalSamples =
                 audioData.size
 
-            if (totalSamples < 2048) {
-
-                promise.reject(
-                    "NO_AUDIO",
-                    "Not enough audio recorded."
-                )
-
+            val pitches = findVoicedPitches(audioData)
+            if (!hasSpeech(pitches)) {
+                promise.reject("NO_SPEECH", "Please speak clearly and record again.")
                 return@Thread
             }
 
             val audioFile = writeWaveFile(audioData)
-
-            val pitches =
-                mutableListOf<Float>()
-
-            var index = 0
-
-            while (
-                index + 2048 < totalSamples
-            ) {
-
-                val frame =
-                    audioData.copyOfRange(
-                        index,
-                        index + 2048
-                    )
-
-                /*
-                 Skip silent frames
-                */
-
-                var energy = 0.0
-
-                for (s in frame) {
-
-                    energy +=
-                        s * s.toDouble()
-
-                }
-
-                val rms =
-                    sqrt(
-                        energy / frame.size
-                    )
-
-                if (rms > 500) {
-
-                    val pitch =
-                        detectPitch(
-                            frame,
-                            sampleRate
-                        )
-
-                    if (
-                        pitch in 50f..400f
-                    ) {
-
-                        pitches.add(pitch)
-
-                    }
-
-                }
-
-                index += 1024
-            }
 
             val averagePitch =
                 if (pitches.isNotEmpty()) {
@@ -362,6 +304,33 @@ private fun finishRecording(
     }.start()
 
 }
+
+    private fun findVoicedPitches(audioData: ShortArray): List<Float> {
+        val frameSize = 2048
+        val frameHop = frameSize / 2
+        val pitches = mutableListOf<Float>()
+        for (offset in 0..(audioData.size - frameSize) step frameHop) {
+            val frame = audioData.copyOfRange(offset, offset + frameSize)
+            val rms = sqrt(frame.sumOf { it * it.toDouble() } / frameSize)
+            if (rms <= 500) continue
+
+            val pitch = detectPitch(frame, sampleRate)
+            if (pitch in 50f..400f) pitches.add(pitch)
+        }
+        return pitches
+    }
+
+    private fun hasSpeech(pitches: List<Float>): Boolean {
+        // With a 64 ms hop, four voiced frames require more than a brief transient.
+        if (pitches.size < 4) return false
+
+        // Ignore extreme estimates and require pitch variation to filter steady tones.
+        val sortedPitches = pitches.sorted()
+        val trimCount = sortedPitches.size / 10
+        val lowPitch = sortedPitches[trimCount]
+        val highPitch = sortedPitches[sortedPitches.lastIndex - trimCount]
+        return highPitch >= lowPitch * 1.05f
+    }
 
     private fun writeWaveFile(audioData: ShortArray): File {
         val file = File(
