@@ -844,3 +844,4 @@ app.get('/', (_req: Request, res: Response) => {
 export const apiV2 = https.onRequest({ cors: true }, app);
 export const agoraRtcEvents = https.onRequest(handleAgoraRtcEvent);
 export { notifyAllUsersWhenExpertOnline } from './hostOnlineNotifications';
+export { recordMissedCallHistory } from './missedCallHistory';

@@ -6,7 +6,7 @@
     "serve": "npm run build && firebase emulators:start --only functions,auth",
     "shell": "npm run build && firebase functions:shell",
     "start": "npm run shell",
-    "deploy": "firebase deploy --only functions:speakly-next:apiV2,functions:speakly-next:agoraRtcEvents",
+    "deploy": "firebase deploy --only functions:speakly-next:apiV2,functions:speakly-next:agoraRtcEvents,functions:speakly-next:recordMissedCallHistory",
     "deploy:verified-calls": "npm run deploy --",
     "logs": "firebase functions:log"
   },

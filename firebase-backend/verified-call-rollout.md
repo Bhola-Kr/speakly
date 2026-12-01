@@ -6,7 +6,7 @@ The call close API applies earnings immediately. Signed Agora leave and channel 
 
 ## Firebase deployment
 
-`apiV2` and `agoraRtcEvents` run in the `speakly-next` codebase in `recent-chat-7fd34`. Older builds still call the original `api` function in the default codebase. Run the following from `firebase-backend/functions` to update the two HTTP functions for the next release.
+`apiV2`, `agoraRtcEvents`, and `recordMissedCallHistory` run in the `speakly-next` codebase in `recent-chat-7fd34`. Older builds still call the original `api` function in the default codebase. Run the following from `firebase-backend/functions` to deploy the call functions for the next release.
 
 ```sh
 npm run deploy:verified-calls -- --project recent-chat-7fd34
